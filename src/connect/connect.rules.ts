@@ -3,7 +3,7 @@
 
 export const CONNECT_MODULE = 'connect';
 export const CONNECT_PERMS = {
-  /** Chat, groups, files, calls, meetings. */
+  /** Kept for old roles; chat no longer needs it (everyone in the company can chat). */
   use: 'connect.use',
   /** Read every chat in the company, manage any group, delete any message. */
   manage: 'connect.manage',
@@ -29,7 +29,11 @@ export interface Actor {
   permissions: string[];
 }
 
-export const canUse = (a: Actor) => a.permissions.includes(CONNECT_PERMS.use) || canManage(a);
+/**
+ * Everyone signed in to a company that has the add-on may chat (the owner's
+ * rule, 8 Dec 2026) — the add-on guard has already checked the company.
+ */
+export const canUse = (a: Actor) => Number(a.company_id) > 0 && Number(a.user_id) > 0;
 export const canManage = (a: Actor) => a.permissions.includes(CONNECT_PERMS.manage);
 
 /** One 1-to-1 chat per pair: "3:12" whoever starts it. */
@@ -136,12 +140,236 @@ export const nextOwner = <T extends MemberLike & { joined_order: number }>(membe
   return [...rest].sort((x, y) => rank(x) - rank(y) || x.joined_order - y.joined_order)[0];
 };
 
+// ── Business records in chat (step 2) ───────────────────────────────────────
+
+/** Records a message can point to. Each shows as a card that opens it. */
+export const RECORD_TYPES = ['quotation', 'invoice', 'customer', 'task'] as const;
+export type RecordType = (typeof RECORD_TYPES)[number];
+/** At most this many records on one message. */
+export const MAX_REFS = 5;
+/** At most this many cards asked for in one go. */
+export const MAX_CARDS = 30;
+
+export const RECORD_NAME: Record<RecordType, string> = {
+  quotation: 'Quotation',
+  invoice: 'Invoice',
+  customer: 'Customer',
+  task: 'Task',
+};
+
+/** What someone needs to see a record of each kind — the same as its own page. */
+export const RECORD_PERMISSION: Record<RecordType, string> = {
+  quotation: 'quotations.view',
+  invoice: 'invoices.view',
+  customer: 'customers.view',
+  task: 'tasks.view',
+};
+
+export interface RecordRef {
+  type: RecordType;
+  id: number;
+  label: string;
+}
+
+const isRecordType = (v: unknown): v is RecordType => RECORD_TYPES.includes(v as RecordType);
+
+/** The kinds of record this person may look up and share. */
+export const recordTypesFor = (a: Actor): RecordType[] => RECORD_TYPES.filter((t) => a.permissions.includes(RECORD_PERMISSION[t]));
+
+/**
+ * Records asked for: [{type, id}] or "quotation:12" strings (or one comma
+ * list). Unknown kinds and bad ids are dropped, repeats removed.
+ */
+export const parseRefs = (raw: unknown, max = MAX_REFS): { type: RecordType; id: number }[] => {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+  const out: { type: RecordType; id: number }[] = [];
+  for (const v of list) {
+    let type: unknown;
+    let id: unknown;
+    if (typeof v === 'string') [type, id] = v.trim().split(':');
+    else if (v && typeof v === 'object') ({ type, id } = v as any);
+    const n = posInt(id);
+    if (!isRecordType(type) || !n || out.some((r) => r.type === type && r.id === n)) continue;
+    out.push({ type, id: n });
+    if (out.length >= max) break;
+  }
+  return out;
+};
+
+/** The records saved on a message (in its meta), as they were when sent. */
+export const refsOf = (meta: Record<string, any> | null | undefined): RecordRef[] =>
+  (Array.isArray(meta?.refs) ? meta!.refs : [])
+    .filter((r: any) => isRecordType(r?.type) && posInt(r?.id))
+    .map((r: any) => ({ type: r.type, id: Number(r.id), label: String(r.label || `#${r.id}`).slice(0, 120) }))
+    .slice(0, MAX_REFS);
+
+export const refKey = (r: { type: string; id: number }) => `${r.type}:${r.id}`;
+
+/** Where each record opens in the app (the same links the AI Assistant gives). */
+export const recordLink = (type: RecordType, id: number): string =>
+  ({
+    quotation: `/app/quotation?open=${id}`,
+    invoice: `/app/invoice?open=${id}`,
+    customer: `/app/customers?open=${id}`,
+    task: `/app/tasks?task=${id}`,
+  })[type];
+
+/**
+ * Tasks follow the Tasks page: managers see every task, everyone else the
+ * tasks they made or were given.
+ */
+export const canSeeTask = (t: { created_by: unknown; assignee_id: unknown }, a: Actor): boolean =>
+  a.permissions.includes(RECORD_PERMISSION.task) &&
+  (a.permissions.includes('tasks.manage') || Number(t.created_by) === Number(a.user_id) || Number(t.assignee_id) === Number(a.user_id));
+
+// ── Calls (step 3) ──────────────────────────────────────────────────────────
+// A call is a chat message of kind CALL; its state lives in meta.call. The
+// browsers set up the media between themselves (through the live relay); the
+// server only records start → answer/decline → end, so history and missed
+// calls are right even when a page closes mid-call.
+
+export type CallKind = 'voice' | 'video';
+export type CallStatus = 'ringing' | 'ongoing' | 'ended' | 'missed' | 'declined' | 'cancelled' | 'failed';
+/** How long the phone rings before the caller's page gives up. */
+export const RING_SECONDS = 45;
+/** A call still "ringing" after this long: the caller's page closed, so it was missed. */
+export const RING_STALE_SECONDS = 75;
+/** A call still "ongoing" after this long: both pages closed without saying so. */
+export const ONGOING_STALE_HOURS = 6;
+/** A browser tab's id, so call set-up reaches the one tab that took the call. */
+export const isDevice = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{6,40}$/.test(v);
+
+export interface CallInfo {
+  kind: CallKind;
+  mode: 'p2p';
+  status: CallStatus;
+  /** Who started it. */
+  by: number;
+  started_at: string;
+  answered_at?: string | null;
+  answered_by?: number | null;
+  ended_at?: string | null;
+  /** Seconds talked (answered → ended). */
+  duration?: number | null;
+  reason?: string | null;
+  /** Which tab on each side, for routing the set-up. */
+  devices?: { caller?: string | null; callee?: string | null };
+}
+
+const CALL_STATUSES: CallStatus[] = ['ringing', 'ongoing', 'ended', 'missed', 'declined', 'cancelled', 'failed'];
+
+/** The call saved on a message, or null. */
+export const callOf = (meta: Record<string, any> | null | undefined): CallInfo | null => {
+  const c = meta?.call;
+  if (!c || typeof c !== 'object' || !CALL_STATUSES.includes(c.status) || !posInt(c.by)) return null;
+  return { ...c, kind: c.kind === 'video' ? 'video' : 'voice', mode: 'p2p', by: Number(c.by) };
+};
+
+const ms = (iso: unknown) => {
+  const t = Date.parse(String(iso || ''));
+  return Number.isNaN(t) ? null : t;
+};
+
+/** The call as it really stands now: a stale "ringing" is missed, a stale "ongoing" is over. */
+export const callNow = (c: CallInfo, now = Date.now()): CallInfo => {
+  if (c.status === 'ringing' && now - (ms(c.started_at) ?? now) > RING_STALE_SECONDS * 1000) {
+    return { ...c, status: 'missed', reason: c.reason || 'no_answer' };
+  }
+  if (c.status === 'ongoing' && now - (ms(c.answered_at) ?? ms(c.started_at) ?? now) > ONGOING_STALE_HOURS * 3600 * 1000) {
+    return { ...c, status: 'ended', reason: c.reason || 'lost', duration: c.duration ?? null };
+  }
+  return c;
+};
+
+export const isLiveCall = (c: CallInfo | null, now = Date.now()) => !!c && ['ringing', 'ongoing'].includes(callNow(c, now).status);
+
+export type CallAction = { do: 'answer'; device: string } | { do: 'decline'; busy?: boolean } | { do: 'end'; reason?: string };
+
+/**
+ * The next state of a call, or an error in plain words. Only the two people
+ * in a 1-to-1 call may act on it: the caller cancels or hangs up; the other
+ * person answers, declines or hangs up. Ending an ended call is a no-op.
+ */
+export const nextCall = (c0: CallInfo, action: CallAction, actor: number, now = Date.now()): CallInfo | string => {
+  const c = callNow(c0, now);
+  const at = new Date(now).toISOString();
+  const caller = Number(actor) === Number(c.by);
+  switch (action.do) {
+    case 'answer':
+      if (caller) return "You can't answer your own call";
+      if (c.status === 'ongoing') return Number(c.answered_by) === Number(actor) ? 'You answered this call on another device' : 'Someone else answered this call';
+      if (c.status !== 'ringing') return 'This call has ended';
+      return { ...c, status: 'ongoing', answered_at: at, answered_by: Number(actor), devices: { ...(c.devices || {}), callee: action.device } };
+    case 'decline':
+      if (caller) return 'Hang up instead';
+      if (c.status !== 'ringing') return c.status === 'ongoing' ? 'This call was answered' : 'This call has ended';
+      return { ...c, status: 'declined', ended_at: at, reason: action.busy ? 'busy' : 'declined' };
+    case 'end': {
+      if (!['ringing', 'ongoing'].includes(c.status)) return c; // already over
+      if (c.status === 'ringing') {
+        if (!caller) return 'Decline the call instead';
+        const noAnswer = action.reason === 'no_answer';
+        return { ...c, status: noAnswer ? 'missed' : 'cancelled', ended_at: at, reason: noAnswer ? 'no_answer' : 'cancelled' };
+      }
+      if (!caller && Number(c.answered_by) !== Number(actor)) return "You're not in this call";
+      const from = ms(c.answered_at) ?? now;
+      const failed = action.reason === 'failed';
+      return {
+        ...c,
+        status: failed ? 'failed' : 'ended',
+        ended_at: at,
+        duration: Math.max(0, Math.round((now - from) / 1000)),
+        reason: ['failed', 'lost', 'hangup'].includes(String(action.reason)) ? String(action.reason) : 'hangup',
+      };
+    }
+  }
+};
+
+/** 45 s → "0:45", 252 s → "4:12", 3723 s → "1:02:03". */
+export const durationText = (sec: number | null | undefined): string => {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${r}` : `${m}:${r}`;
+};
+
+/** One line for the chats list and notifications, from where the viewer stands. */
+export const callLine = (c: CallInfo, viewer: number): string => {
+  const n = callNow(c);
+  const icon = n.kind === 'video' ? '📹' : '📞';
+  const what = n.kind === 'video' ? 'video call' : 'voice call';
+  const mine = Number(viewer) === Number(n.by);
+  switch (n.status) {
+    case 'ringing':
+      return `${icon} ${mine ? 'Calling…' : `Incoming ${what}`}`;
+    case 'ongoing':
+      return `${icon} ${n.kind === 'video' ? 'Video' : 'Voice'} call · now`;
+    case 'ended':
+      return `${icon} ${n.kind === 'video' ? 'Video' : 'Voice'} call${n.duration != null ? ` · ${durationText(n.duration)}` : ''}`;
+    case 'failed':
+      return `${icon} ${n.kind === 'video' ? 'Video' : 'Voice'} call · couldn't connect`;
+    case 'declined':
+      return mine ? `${icon} ${n.kind === 'video' ? 'Video' : 'Voice'} call · ${n.reason === 'busy' ? 'busy' : 'declined'}` : `${icon} Declined ${what}`;
+    case 'missed':
+    case 'cancelled':
+      return mine ? `${icon} ${n.kind === 'video' ? 'Video' : 'Voice'} call · no answer` : `${icon} Missed ${what}`;
+  }
+};
+
 /** A short one-line preview for the chats list and notifications. */
-export const preview = (m: { kind: string; body?: string | null; deleted_at?: unknown; files?: number }, max = 90): string => {
+export const preview = (
+  m: { kind: string; body?: string | null; deleted_at?: unknown; files?: number; refs?: { type: string; label: string }[]; call?: CallInfo | null; viewer?: number },
+  max = 90,
+): string => {
   if (m.deleted_at) return 'Message deleted';
+  if (m.kind === 'CALL' && m.call) return callLine(m.call, Number(m.viewer || 0));
   const text = (m.body || '').replace(/\s+/g, ' ').trim();
   if (text) return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
   if (m.files) return m.files === 1 ? '📎 File' : `📎 ${m.files} files`;
+  const refs = m.refs || [];
+  if (refs.length === 1) return `🔗 ${RECORD_NAME[refs[0].type as RecordType] || 'Record'} ${refs[0].label}`.slice(0, max);
+  if (refs.length > 1) return `🔗 ${refs.length} records`;
   return '';
 };
 

@@ -103,11 +103,12 @@ export const MODULE_CATALOG: readonly ModuleDefinition[] = [
     key: 'connect',
     name: 'Chat & Meetings',
     description:
-      'Chat with your colleagues one-to-one or in groups, share files and photos, see who is online and when messages are read — live, inside your company only. Calls and meetings come next.',
+      'Chat with your colleagues one-to-one or in groups, call them (voice or video, with screen sharing), share files, photos, quotations, invoices, customers and tasks, and turn a message into a task — live, inside your company only. Everyone in the company gets it. Group calls and meetings come next.',
     core: false,
     plan: 'FREE',
     permissionPrefixes: ['connect.'],
-    grantPermissions: ['connect.use'],
+    // No roles to pick: everyone in the company can chat while it's connected
+    // (the owner's rule, 8 Dec 2026). connect.manage stays for Admins.
   },
 ];
 

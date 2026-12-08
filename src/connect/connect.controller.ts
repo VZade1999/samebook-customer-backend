@@ -21,7 +21,9 @@ import { successRes } from 'src/Util/response.util';
 import { AuthGuard } from 'src/middlewares/auth.guard';
 import { ModuleGuard } from 'src/company-modules/module.guard';
 import { RequireModule } from 'src/company-modules/require-module.decorator';
+import { ChatCallsService } from './chat-calls.service';
 import { ChatFilesService } from './chat-files.service';
+import { ChatRecordsService } from './chat-records.service';
 import { ChatService } from './chat.service';
 import { ConnectError } from './connect-db';
 import { Actor, CONNECT_MODULE } from './connect.rules';
@@ -46,6 +48,8 @@ export class ConnectController {
   constructor(
     private readonly chat: ChatService,
     private readonly files: ChatFilesService,
+    private readonly recordCards: ChatRecordsService,
+    private readonly calls: ChatCallsService,
     private readonly appLogger: AppLogger,
   ) {}
 
@@ -96,6 +100,55 @@ export class ConnectController {
   @Get('/search')
   search(@Req() req: Request, @Res() res: Response, @Query() q: any) {
     return this.send(res, 'search', () => this.chat.search(this.actor(req), q));
+  }
+
+  // ── calls ──────────────────────────────────────────────────────────────
+
+  @Get('/calls/config')
+  callConfig(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'callConfig', async () => this.calls.config(this.actor(req)));
+  }
+
+  @Post('/conversations/:id/calls')
+  startCall(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'startCall', () => this.calls.start(this.actor(req), id, body), 'Calling');
+  }
+
+  @Post('/calls/:id/answer')
+  answerCall(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'answerCall', () => this.calls.answer(this.actor(req), id, body));
+  }
+
+  @Post('/calls/:id/decline')
+  declineCall(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'declineCall', () => this.calls.decline(this.actor(req), id, body));
+  }
+
+  @Post('/calls/:id/end')
+  endCall(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'endCall', () => this.calls.end(this.actor(req), id, body || {}));
+  }
+
+  // ── business records ───────────────────────────────────────────────────
+
+  /** The "#" picker: quotations, invoices, customers and tasks this person may link. */
+  @Get('/records')
+  records(@Req() req: Request, @Res() res: Response, @Query() q: any) {
+    return this.send(res, 'records', () => {
+      const a = this.actor(req);
+      this.chat.assertUse(a);
+      return this.recordCards.search(a, q);
+    });
+  }
+
+  /** Cards for the records on messages (?refs=quotation:12,task:5), as this person may see them. */
+  @Get('/cards')
+  cards(@Req() req: Request, @Res() res: Response, @Query('refs') refs: string, @Query('today') today: string) {
+    return this.send(res, 'cards', () => {
+      const a = this.actor(req);
+      this.chat.assertUse(a);
+      return this.recordCards.cards(a, refs, today);
+    });
   }
 
   @Get('/admin/conversations')

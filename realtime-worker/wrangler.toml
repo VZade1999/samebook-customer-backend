@@ -1,0 +1,20 @@
+# SameBook live relay (Chat & Meetings). Free Workers plan: Durable Objects
+# must use the SQLite backend (new_sqlite_classes). One Durable Object per
+# company holds that company's open WebSockets.
+#
+# Secret (never in this file): wrangler secret put REALTIME_SECRET
+# Locally it comes from .dev.vars (REALTIME_SECRET=...).
+name = "samebook-realtime"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+
+[observability]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "CompanyHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CompanyHub"]

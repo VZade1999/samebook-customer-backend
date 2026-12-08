@@ -15,6 +15,8 @@ import {
   canRemoveMember,
   canRunGroup,
   canUse,
+  callNow,
+  callOf,
   cleanBody,
   cleanLine,
   colorFor,
@@ -26,8 +28,11 @@ import {
   nextOwner,
   posInt,
   preview,
+  refKey,
+  refsOf,
 } from './connect.rules';
 import { ChatFilesService, IncomingFile } from './chat-files.service';
+import { ChatRecordsService } from './chat-records.service';
 import { RealtimeService } from './realtime.service';
 
 interface Member {
@@ -48,14 +53,8 @@ interface Access {
   asAdmin: boolean;
 }
 
-/** Everyone who may chat: Admins (by code), or a role holding connect.use / connect.manage. */
-const CAN_CHAT_SQL = `EXISTS (
-  SELECT 1 FROM user_roles ur
-  JOIN roles r ON r.id = ur.role_id
-  LEFT JOIN role_permissions rp ON rp.role_id = r.id
-  LEFT JOIN permissions p ON p.id = rp.permission_id
-  WHERE ur.user_id = u.id AND (r.level <= 1 OR p.name IN ('connect.use', 'connect.manage'))
-)`;
+/** Everyone in the company may chat (any role), so no extra condition. */
+const CAN_CHAT_SQL = '1 = 1';
 
 /** Unread = other people's live, non-system messages after my last read one. */
 const UNREAD_SQL = `(SELECT COUNT(*) FROM chat_messages z
@@ -69,12 +68,13 @@ export class ChatService {
     private readonly files: ChatFilesService,
     private readonly live: RealtimeService,
     private readonly notifications: NotificationsService,
+    private readonly records: ChatRecordsService,
   ) {}
 
   // ── access ──────────────────────────────────────────────────────────────
 
   assertUse(a: Actor) {
-    if (!canUse(a)) throw forbidden("You don't have chat yet — ask your Admin to give your role \"Chat & Meetings\" in Roles");
+    if (!canUse(a)) throw forbidden('Please sign in again');
   }
 
   private async members(convId: number, t?: any): Promise<Member[]> {
@@ -113,6 +113,16 @@ export class ChatService {
     const acc = await this.access(a, convId, t);
     if (!acc.me) throw forbidden('Only people in this chat can write in it. As Admin you can read it.');
     return acc as Access & { me: Member };
+  }
+
+  /** For calls: the chat, its people and my place in it (people in the chat only). */
+  memberAccess(a: Actor, convId: number) {
+    return this.memberOrThrow(a, convId);
+  }
+
+  /** For calls: these messages in the shape the browser knows. */
+  messagesByIds(a: Actor, convId: number, ids: number[]) {
+    return this.loadMessages(a, convId, { ids });
   }
 
   /** People of this company who may chat (for "new chat", groups and @mentions). */
@@ -213,7 +223,7 @@ export class ChatService {
                 ? 'You'
                 : personName(r.ls_first, r.ls_last, r.ls_email)
               : null,
-            preview: preview({ kind: r.lm_kind, body: r.lm_body, deleted_at: r.lm_deleted, files: Number(meta.files || 0) }),
+            preview: preview({ kind: r.lm_kind, body: r.lm_body, deleted_at: r.lm_deleted, files: Number(meta.files || 0), refs: refsOf(meta), call: callOf(meta), viewer: a.user_id }),
             created_at: iso(r.lm_at),
           }
         : null,
@@ -300,7 +310,7 @@ export class ChatService {
       return this.conversation(a, Number(existing.id));
     }
     const ok = await this.chatters(a, [other]);
-    if (!ok.has(other)) throw bad("This person can't chat yet — their role needs \"Chat & Meetings\" in Roles");
+    if (!ok.has(other)) throw bad("This person's account is switched off or isn't in your company");
     let id: number;
     try {
       id = await this.db.tx(async (t) => {
@@ -336,7 +346,7 @@ export class ChatService {
     if (wanted.length + 1 > MAX_GROUP_MEMBERS) throw bad(`A group can have at most ${MAX_GROUP_MEMBERS} people`);
     const ok = await this.chatters(a, wanted);
     const added = wanted.filter((id) => ok.has(id));
-    if (!added.length) throw bad("None of these people can chat yet — their roles need \"Chat & Meetings\" in Roles");
+    if (!added.length) throw bad("None of these people are active in your company");
     const me = await this.myName(a);
     const { id, msgId } = await this.db.tx(async (t) => {
       const cid = await this.db.insert(
@@ -426,7 +436,7 @@ export class ChatService {
     if (present.size + wanted.length > MAX_GROUP_MEMBERS) throw bad(`A group can have at most ${MAX_GROUP_MEMBERS} people`);
     const ok = await this.chatters(a, wanted);
     const added = wanted.filter((id) => ok.has(id));
-    if (!added.length) throw bad("These people can't chat yet — their roles need \"Chat & Meetings\" in Roles");
+    if (!added.length) throw bad("These people aren't active in your company");
     const me = await this.myName(a);
     const names = added.map((id) => ok.get(id)!);
     const msgId = await this.db.tx(async (t) => {
@@ -601,6 +611,11 @@ export class ChatService {
         body: deleted ? null : r.body || '',
         mentions: deleted ? [] : Array.isArray(meta.mentions) ? meta.mentions.map(Number) : [],
         files: deleted ? [] : files.get(Number(r.id)) || [],
+        // Only which records, never their details: each reader's browser asks
+        // for the cards it may see (/connect/cards), so live events stay safe.
+        refs: deleted ? [] : refsOf(meta),
+        // A call's state as it stands now (a ringing call nobody ended counts as missed).
+        call: !deleted && r.kind === 'CALL' && callOf(meta) ? callNow(callOf(meta)!) : null,
         reactions: rx ? [...rx.entries()].map(([emoji, users]) => ({ emoji, users })) : [],
         reply_to: r.reply_to_id ? replies.get(Number(r.reply_to_id)) || { id: Number(r.reply_to_id), missing: true } : null,
         client_id: r.client_id || null,
@@ -625,7 +640,10 @@ export class ChatService {
         {
           id: Number(r.id),
           sender_name: r.sender_id ? personName(r.first_name, r.last_name, r.email) : null,
-          preview: preview({ kind: r.kind, body: r.body, deleted_at: r.deleted_at, files: Number(parseMeta(r.meta).files || 0) }, 120),
+          preview: preview(
+            { kind: r.kind, body: r.body, deleted_at: r.deleted_at, files: Number(parseMeta(r.meta).files || 0), refs: refsOf(parseMeta(r.meta)), call: callOf(parseMeta(r.meta)), viewer: a.user_id },
+            120,
+          ),
           deleted: !!r.deleted_at,
         },
       ]),
@@ -642,7 +660,8 @@ export class ChatService {
     if (text.length > MAX_BODY) throw bad(`A message can be at most ${MAX_BODY} characters`);
     const incoming: IncomingFile[] = Array.isArray(body?.files) ? body.files.slice(0, MAX_FILES_PER_MESSAGE + 1) : [];
     if (incoming.length > MAX_FILES_PER_MESSAGE) throw bad(`Send at most ${MAX_FILES_PER_MESSAGE} files at a time`);
-    if (!text && !incoming.length) throw bad('Write a message or attach a file');
+    const hasRefs = Array.isArray(body?.refs) ? body.refs.length > 0 : !!body?.refs;
+    if (!text && !incoming.length && !hasRefs) throw bad('Write a message or attach a file');
     const clientId = typeof body?.client_id === 'string' && /^[A-Za-z0-9_-]{6,40}$/.test(body.client_id) ? body.client_id : null;
     if (clientId) {
       // A retry of a message that already arrived: answer with it, don't save it twice.
@@ -659,10 +678,14 @@ export class ChatService {
       if (!r) replyTo = null;
     }
     const mentions = keepMentions(body?.mentions, acc.members.map((m) => m.user_id), a.user_id);
+    // Each record must exist and be the sender's to see (same rules as its page).
+    const refs = hasRefs ? await this.records.check(a, body.refs) : [];
+    if (!text && !incoming.length && !refs.length) throw bad('Write a message or attach a file');
     const checked = incoming.length ? await this.files.checkIncoming(a, convId, incoming) : [];
     const meta: Record<string, unknown> = {};
     if (mentions.length) meta.mentions = mentions;
     if (checked.length) meta.files = checked.length;
+    if (refs.length) meta.refs = refs;
 
     const save = () => this.db.tx(async (t) => {
       const id = await this.db.insert(
@@ -710,7 +733,7 @@ export class ChatService {
         module: 'connect',
         type: 'chat_mention',
         title: `${message.sender?.name || 'Someone'} mentioned you${where}`,
-        body: preview({ kind: 'TEXT', body: text, files: checked.length }, 200),
+        body: preview({ kind: 'TEXT', body: text, files: checked.length, refs }, 200),
         link: `/app/chat?c=${convId}&m=${msgId}`,
         entityType: 'chat_message',
         entityId: msgId,
@@ -732,13 +755,19 @@ export class ChatService {
     if (!acc.me || !canEdit(msg, a)) throw forbidden('You can only edit your own messages');
     const text = cleanBody(body?.body);
     if (text.length > MAX_BODY) throw bad(`A message can be at most ${MAX_BODY} characters`);
-    const files = Number(parseMeta(msg.meta).files || 0);
-    if (!text && !files) throw bad("A message can't be empty — delete it instead");
-    if (text === (msg.body || '')) return (await this.loadMessages(a, Number(msg.conversation_id), { ids: [messageId] }))[0];
     const meta = parseMeta(msg.meta);
+    const files = Number(meta.files || 0);
+    const before = refsOf(meta);
+    // Records change only when the edit sends a new list.
+    const refs = body?.refs === undefined ? before : await this.records.check(a, body.refs);
+    if (!text && !files && !refs.length) throw bad("A message can't be empty — delete it instead");
+    const sameRefs = refs.map(refKey).join(',') === before.map(refKey).join(',');
+    if (text === (msg.body || '') && sameRefs) return (await this.loadMessages(a, Number(msg.conversation_id), { ids: [messageId] }))[0];
     const mentions = keepMentions(body?.mentions ?? meta.mentions, acc.members.map((m) => m.user_id), a.user_id);
     if (mentions.length) meta.mentions = mentions;
     else delete meta.mentions;
+    if (refs.length) meta.refs = refs;
+    else delete meta.refs;
     await this.db.run('UPDATE chat_messages SET body = :b, meta = :meta, edited_at = NOW() WHERE id = :id', {
       b: text || null,
       meta: Object.keys(meta).length ? JSON.stringify(meta) : null,

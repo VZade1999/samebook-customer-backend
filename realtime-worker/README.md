@@ -1,0 +1,64 @@
+# SameBook live relay (Chat & Meetings)
+
+A small Cloudflare Worker that keeps everyone's live connection open and passes on "new message", "typing" and "online" news. The SameBook backend saves everything first; this Worker never touches the database. If it's down, chats still work and refresh every 90 seconds.
+
+It lives inside the backend repo (`customer-backend.service/realtime-worker`) so it's saved in Git, but it's a separate project: it has its own `package.json`, the backend build skips it (`tsconfig.json`, `tsconfig.build.json`) and Vercel doesn't upload it (`.vercelignore`).
+
+It runs on Cloudflare's **free** Workers plan: 100,000 requests a day, reset at 5:30 AM India time.
+
+## Put it online (one time, about 10 minutes)
+
+Do these on your computer, in a terminal opened in this folder (`customer-backend.service/realtime-worker`). Run `npm install` once first.
+
+1. **Sign in to Cloudflare** (a browser window opens; click *Allow*):
+
+   ```
+   npx wrangler login
+   ```
+
+2. **Publish the Worker:**
+
+   ```
+   npx wrangler deploy
+   ```
+
+   At the end it prints your Worker's address, like
+   `https://samebook-realtime.<your-name>.workers.dev`. Copy it.
+
+3. **Make a secret password** that the backend and the Worker share. This prints a long random password; copy it and keep it private:
+
+   ```
+   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+   ```
+
+4. **Give the password to the Worker** (it asks for the value; paste the password):
+
+   ```
+   npx wrangler secret put REALTIME_SECRET
+   ```
+
+5. **Give both to the backend on Vercel.** Open the backend project → *Settings* → *Environment Variables* and add:
+
+   | Name | Value |
+   |---|---|
+   | `REALTIME_URL` | the Worker address from step 2 |
+   | `REALTIME_SECRET` | the password from step 3 |
+
+   Then redeploy the backend.
+
+6. **For your own computer:** add the same two lines to the backend's `.env.local` (one folder up) and restart the backend.
+
+Check it works: open `https://<your Worker address>/health`. It should show `{"ok":true}`. In SameBook → Chat, the header shows a green **Live** badge.
+
+## Test on your computer
+
+```
+echo REALTIME_SECRET=any-long-test-password-1234567890 > .dev.vars
+npx wrangler dev --port 8787
+```
+
+Then run the backend with `REALTIME_URL=http://127.0.0.1:8787` and the same `REALTIME_SECRET`.
+
+## Changing it later
+
+Edit `src/index.ts`, then run `npx wrangler deploy` again. Type check: `npx tsc --noEmit`.

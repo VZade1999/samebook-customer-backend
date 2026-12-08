@@ -1,7 +1,17 @@
 import {
   Actor,
+  CallInfo,
+  callLine,
+  callNow,
+  callOf,
+  durationText,
+  isDevice,
+  isLiveCall,
+  nextCall,
   canDelete,
   canEdit,
+  canSeeTask,
+  canUse,
   canRemoveMember,
   canRunGroup,
   cleanBody,
@@ -15,14 +25,24 @@ import {
   keepMentions,
   likePattern,
   nextOwner,
+  parseRefs,
   preview,
   readBy,
+  recordLink,
+  recordTypesFor,
+  refKey,
+  refsOf,
 } from './connect.rules';
 
 const staff = (user_id: number): Actor => ({ company_id: 1, user_id, permissions: ['connect.use'] });
 const admin = (user_id: number): Actor => ({ company_id: 1, user_id, permissions: ['connect.use', 'connect.manage'] });
 
 describe('connect rules', () => {
+  it('everyone signed in to the company may chat, whatever their role', () => {
+    expect(canUse({ company_id: 1, user_id: 9, permissions: [] })).toBe(true);
+    expect(canUse({ company_id: 0, user_id: 9, permissions: [] })).toBe(false);
+  });
+
   it('one 1-to-1 chat per pair, whoever starts it', () => {
     expect(directKey(12, 3)).toBe('3:12');
     expect(directKey(3, 12)).toBe('3:12');
@@ -113,6 +133,117 @@ describe('connect rules', () => {
     ];
     expect(readBy(50, 1, members)).toEqual([3]);
     expect(readBy(40, 9, members)).toEqual([1, 2, 3]);
+  });
+
+  it('records on a message: known kinds, whole ids, no repeats, at most 5', () => {
+    expect(parseRefs([{ type: 'quotation', id: 12 }, 'task:5', 'quotation:12', { type: 'order', id: 1 }, 'invoice:-3', 'customer:x'])).toEqual([
+      { type: 'quotation', id: 12 },
+      { type: 'task', id: 5 },
+    ]);
+    expect(parseRefs('invoice:1,invoice:2')).toEqual([{ type: 'invoice', id: 1 }, { type: 'invoice', id: 2 }]);
+    expect(parseRefs(Array.from({ length: 9 }, (_, i) => `task:${i + 1}`))).toHaveLength(5);
+    expect(parseRefs(null)).toEqual([]);
+  });
+
+  it('saved records are read back safely', () => {
+    expect(refsOf({ refs: [{ type: 'quotation', id: '7', label: 'QT/7' }, { type: 'hack', id: 1 }, { type: 'task', id: 0 }] })).toEqual([
+      { type: 'quotation', id: 7, label: 'QT/7' },
+    ]);
+    expect(refsOf({ refs: [{ type: 'task', id: 3 }] })).toEqual([{ type: 'task', id: 3, label: '#3' }]);
+    expect(refsOf(null)).toEqual([]);
+    expect(refKey({ type: 'task', id: 3 })).toBe('task:3');
+    expect(recordLink('quotation', 7)).toBe('/app/quotation?open=7');
+    expect(recordLink('task', 3)).toBe('/app/tasks?task=3');
+  });
+
+  it('records follow each page’s own permission', () => {
+    const sales: Actor = { company_id: 1, user_id: 4, permissions: ['quotations.view', 'customers.view'] };
+    expect(recordTypesFor(sales)).toEqual(['quotation', 'customer']);
+    expect(recordTypesFor({ company_id: 1, user_id: 4, permissions: [] })).toEqual([]);
+  });
+
+  it('tasks: managers see all, others only tasks they made or were given', () => {
+    const t = { created_by: 1, assignee_id: 2 };
+    const staffT = (id: number): Actor => ({ company_id: 1, user_id: id, permissions: ['tasks.view'] });
+    expect(canSeeTask(t, staffT(1))).toBe(true);
+    expect(canSeeTask(t, staffT(2))).toBe(true);
+    expect(canSeeTask(t, staffT(3))).toBe(false);
+    expect(canSeeTask(t, { company_id: 1, user_id: 3, permissions: ['tasks.view', 'tasks.manage'] })).toBe(true);
+    expect(canSeeTask(t, { company_id: 1, user_id: 1, permissions: [] })).toBe(false); // Tasks switched off
+  });
+
+  it('previews of records-only messages', () => {
+    expect(preview({ kind: 'TEXT', body: '', refs: [{ type: 'quotation', label: 'QT/0381' }] })).toBe('🔗 Quotation QT/0381');
+    expect(preview({ kind: 'TEXT', body: '', refs: [{ type: 'task', label: 'TK-1' }, { type: 'invoice', label: 'INV-2' }] })).toBe('🔗 2 records');
+    expect(preview({ kind: 'TEXT', body: 'See #QT/0381', refs: [{ type: 'quotation', label: 'QT/0381' }] })).toBe('See #QT/0381');
+  });
+
+  describe('calls', () => {
+    const T0 = Date.parse('2026-12-08T10:00:00Z');
+    const ringing: CallInfo = { kind: 'voice', mode: 'p2p', status: 'ringing', by: 1, started_at: new Date(T0).toISOString(), devices: { caller: 'tabA12345' } };
+    const at = (sec: number) => T0 + sec * 1000;
+
+    it('the other person answers; it routes to the tab that answered', () => {
+      const c = nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(5)) as CallInfo;
+      expect(c.status).toBe('ongoing');
+      expect(c.answered_by).toBe(2);
+      expect(c.devices).toEqual({ caller: 'tabA12345', callee: 'tabB12345' });
+      expect(nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 1, at(5))).toBe("You can't answer your own call");
+      expect(nextCall(c, { do: 'answer', device: 'tabC12345' }, 2, at(6))).toBe('You answered this call on another device');
+    });
+
+    it('declined, or busy', () => {
+      expect((nextCall(ringing, { do: 'decline' }, 2, at(3)) as CallInfo).status).toBe('declined');
+      expect((nextCall(ringing, { do: 'decline', busy: true }, 2, at(3)) as CallInfo).reason).toBe('busy');
+      expect(nextCall(ringing, { do: 'decline' }, 1, at(3))).toBe('Hang up instead');
+    });
+
+    it('the caller cancels, or gives up after ringing (missed)', () => {
+      expect((nextCall(ringing, { do: 'end' }, 1, at(8)) as CallInfo).status).toBe('cancelled');
+      expect((nextCall(ringing, { do: 'end', reason: 'no_answer' }, 1, at(45)) as CallInfo).status).toBe('missed');
+      expect(nextCall(ringing, { do: 'end' }, 2, at(8))).toBe('Decline the call instead');
+    });
+
+    it('hanging up records how long they talked; ending twice changes nothing', () => {
+      const on = nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(5)) as CallInfo;
+      const done = nextCall(on, { do: 'end' }, 2, at(5 + 252)) as CallInfo;
+      expect(done.status).toBe('ended');
+      expect(done.duration).toBe(252);
+      expect(durationText(done.duration)).toBe('4:12');
+      expect(nextCall(done, { do: 'end' }, 1, at(400))).toEqual(done);
+      expect(nextCall(on, { do: 'end' }, 3, at(9))).toBe("You're not in this call");
+      expect((nextCall(on, { do: 'end', reason: 'failed' }, 1, at(20)) as CallInfo).status).toBe('failed');
+    });
+
+    it('stale calls: ringing with nobody there is missed; a forgotten call is over', () => {
+      expect(callNow(ringing, at(60)).status).toBe('ringing');
+      expect(callNow(ringing, at(80)).status).toBe('missed');
+      expect(isLiveCall(ringing, at(80))).toBe(false);
+      const on = nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(5)) as CallInfo;
+      expect(callNow(on, at(3600)).status).toBe('ongoing');
+      expect(callNow(on, at(7 * 3600)).status).toBe('ended');
+      expect(nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(90))).toBe('This call has ended');
+    });
+
+    it('call lines from each side', () => {
+      const ended = { ...ringing, status: 'ended' as const, duration: 45 };
+      expect(callLine(ended, 2)).toBe('📞 Voice call · 0:45');
+      expect(callLine({ ...ringing, status: 'missed' }, 2)).toBe('📞 Missed voice call');
+      expect(callLine({ ...ringing, status: 'missed' }, 1)).toBe('📞 Voice call · no answer');
+      expect(callLine({ ...ringing, kind: 'video', status: 'declined', reason: 'busy' }, 1)).toBe('📹 Video call · busy');
+      expect(callLine({ ...ringing, status: 'cancelled' }, 2)).toBe('📞 Missed voice call');
+      expect(preview({ kind: 'CALL', call: ended, viewer: 1 })).toBe('📞 Voice call · 0:45');
+      expect(durationText(3723)).toBe('1:02:03');
+    });
+
+    it('reads calls back safely', () => {
+      expect(callOf({ call: { status: 'ringing', by: '4', kind: 'video', started_at: 'x' } })?.by).toBe(4);
+      expect(callOf({ call: { status: 'hacked', by: 4 } })).toBeNull();
+      expect(callOf({})).toBeNull();
+      expect(isDevice('tab_1234')).toBe(true);
+      expect(isDevice('x')).toBe(false);
+      expect(isDevice('<script>')).toBe(false);
+    });
   });
 
   it('search patterns escape LIKE wildcards', () => {
