@@ -888,7 +888,8 @@ export class ChatService {
   /** Where the browser connects for live updates (null = off; the page polls). */
   liveInfo(a: Actor) {
     this.assertUse(a);
-    return { live: this.live.connectInfo(a.company_id, a.user_id), poll_seconds: 20 };
+    const live = this.live.connectInfo(a.company_id, a.user_id);
+    return { live, poll_seconds: 20, ...(live ? {} : { reason: this.live.problem }) };
   }
 }
 

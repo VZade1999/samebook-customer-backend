@@ -58,6 +58,24 @@ export class RealtimeService {
     return !!(this.base && this.secret);
   }
 
+  /**
+   * Why live updates are off on this server, in plain words (never shows a
+   * value) — so whoever sets up the server can see what to fix. Null when on.
+   */
+  get problem(): string | null {
+    const raw = (process.env.REALTIME_URL || '').trim();
+    const secret = (process.env.REALTIME_SECRET || '').trim();
+    if (!raw) return 'REALTIME_URL is not set on this server (or the server was not redeployed after adding it).';
+    if (/^REALTIME_URL\s*=/i.test(raw)) return 'REALTIME_URL contains "REALTIME_URL=" — put only the address in the value box.';
+    if (/^["']/.test(raw)) return 'REALTIME_URL is wrapped in quotes — remove them.';
+    if (!/^https?:\/\//.test(raw)) return 'REALTIME_URL must start with https://';
+    if (/^https?:\/\/(dash|www)\.cloudflare\.com/i.test(raw)) return 'REALTIME_URL is the Cloudflare dashboard link — use the Worker address (https://…workers.dev).';
+    if (!secret) return 'REALTIME_SECRET is not set on this server (or the server was not redeployed after adding it).';
+    if (/^REALTIME_SECRET\s*=/i.test(secret)) return 'REALTIME_SECRET contains "REALTIME_SECRET=" — put only the password in the value box.';
+    if (secret.length < 16) return 'REALTIME_SECRET is shorter than 16 characters.';
+    return null;
+  }
+
   /** Where and how the browser connects; null when live updates are off. */
   connectInfo(companyId: number, userId: number): { url: string; token: string; expires_in: number } | null {
     if (!this.enabled) return null;
