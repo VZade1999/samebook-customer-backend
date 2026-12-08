@@ -572,17 +572,17 @@ export class ChatService {
     if (order === 'DESC') rows.reverse();
     if (!rows.length) return [];
     const live = rows.filter((r) => !r.deleted_at).map((r) => Number(r.id));
-    const [reactions, files, replies] = await Promise.all([
-      live.length
-        ? this.db.sel('SELECT message_id, emoji, user_id FROM chat_reactions WHERE message_id IN (:ids) ORDER BY created_at', { ids: live })
-        : Promise.resolve([]),
-      live.length ? this.files.forMessages(live) : Promise.resolve(new Map<number, any[]>()),
-      this.replyPreviews(
-        convId,
-        rows.map((r) => Number(r.reply_to_id)).filter((n) => n > 0),
-        a,
-      ),
-    ]);
+    // One query after another, never in parallel: parallel queries open extra
+    // database connections, and the database allows only 500 new ones an hour.
+    const reactions: any[] = live.length
+      ? await this.db.sel('SELECT message_id, emoji, user_id FROM chat_reactions WHERE message_id IN (:ids) ORDER BY created_at', { ids: live })
+      : [];
+    const files = live.length ? await this.files.forMessages(live) : new Map<number, any[]>();
+    const replies = await this.replyPreviews(
+      convId,
+      rows.map((r) => Number(r.reply_to_id)).filter((n) => n > 0),
+      a,
+    );
     const byMsg = new Map<number, Map<string, number[]>>();
     for (const r of reactions) {
       const m = byMsg.get(Number(r.message_id)) || new Map<string, number[]>();
@@ -810,8 +810,8 @@ export class ChatService {
     this.assertUse(a);
     const like = likePattern(q?.q);
     if (!like) return { messages: [], conversations: [], people: [] };
-    const [messages, conversations, people] = await Promise.all([
-      this.db.sel(
+    // Sequential on purpose (one database connection per request).
+    const messages = await this.db.sel(
         `SELECT x.id, x.conversation_id, x.body, x.created_at, x.sender_id, u.first_name, u.last_name, u.email,
                 c.kind, c.title, ou.first_name AS o_first, ou.last_name AS o_last, ou.email AS o_email
          FROM chat_members m
@@ -824,21 +824,20 @@ export class ChatService {
            AND x.deleted_at IS NULL AND x.kind = 'TEXT' AND x.body LIKE :q
          ORDER BY x.id DESC LIMIT 40`,
         { c: a.company_id, me: a.user_id, q: like },
-      ),
-      this.db.sel(
+      );
+    const conversations = await this.db.sel(
         `SELECT c.id, c.title, c.color FROM chat_members m JOIN chat_conversations c ON c.id = m.conversation_id
          WHERE m.company_id = :c AND m.user_id = :me AND m.left_at IS NULL AND c.kind = 'GROUP' AND c.title LIKE :q
          ORDER BY c.last_message_at DESC LIMIT 10`,
         { c: a.company_id, me: a.user_id, q: like },
-      ),
-      this.db.sel(
+      );
+    const people = await this.db.sel(
         `SELECT u.id, u.first_name, u.last_name, u.email, u.designation FROM users u
          WHERE u.company_id = :c AND u.is_active = 1 AND u.id <> :me
            AND (CONCAT_WS(' ', u.first_name, u.last_name) LIKE :q OR u.email LIKE :q) AND ${CAN_CHAT_SQL}
          ORDER BY u.first_name LIMIT 10`,
         { c: a.company_id, me: a.user_id, q: like },
-      ),
-    ]);
+      );
     return {
       messages: messages.map((r) => ({
         id: Number(r.id),
@@ -889,7 +888,9 @@ export class ChatService {
   liveInfo(a: Actor) {
     this.assertUse(a);
     const live = this.live.connectInfo(a.company_id, a.user_id);
-    return { live, poll_seconds: 20, ...(live ? {} : { reason: this.live.problem }) };
+    // Without live updates the page refreshes on a timer. Kept slow: each
+    // refresh can cost a new database connection (500 an hour, shared).
+    return { live, poll_seconds: 90, ...(live ? {} : { reason: this.live.problem }) };
   }
 }
 
