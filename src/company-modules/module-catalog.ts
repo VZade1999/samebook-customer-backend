@@ -99,6 +99,16 @@ export const MODULE_CATALOG: readonly ModuleDefinition[] = [
     permissionPrefixes: ['ai_agent.'],
     grantPermissions: ['ai_agent.view', 'ai_agent.use'],
   },
+  {
+    key: 'connect',
+    name: 'Chat & Meetings',
+    description:
+      'Chat with your colleagues one-to-one or in groups, share files and photos, see who is online and when messages are read — live, inside your company only. Calls and meetings come next.',
+    core: false,
+    plan: 'FREE',
+    permissionPrefixes: ['connect.'],
+    grantPermissions: ['connect.use'],
+  },
 ];
 
 export const CORE_MODULE_KEYS: readonly string[] = MODULE_CATALOG.filter((m) => m.core).map(

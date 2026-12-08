@@ -116,7 +116,10 @@ export class DriveStorage {
     return data ? (Buffer.isBuffer(data) ? data : Buffer.from(data)) : null;
   }
 
-  /** Drops chunks of uploads that were started but never saved (> 1 day old). */
+  /**
+   * Drops chunks of uploads that were started but never saved (> 1 day old).
+   * Chat files (chat_attachments) share this storage, so they count as saved.
+   */
   async sweepOrphans() {
     if (this.mode !== 'db' || Date.now() - this.lastSweep < 10 * 60 * 1000) return;
     this.lastSweep = Date.now();
@@ -124,7 +127,8 @@ export class DriveStorage {
       .query(
         `DELETE c FROM drive_blob_chunks c
          LEFT JOIN drive_file_versions v ON v.storage_key = c.storage_key
-         WHERE v.id IS NULL AND c.created_at < NOW() - INTERVAL 1 DAY`,
+         LEFT JOIN chat_attachments a ON a.storage_key = c.storage_key
+         WHERE v.id IS NULL AND a.id IS NULL AND c.created_at < NOW() - INTERVAL 1 DAY`,
       )
       .catch(() => undefined);
   }
@@ -284,8 +288,11 @@ export class DriveStorage {
     return `${getAccessSecret()}:drive-upload`;
   }
 
-  /** Where the browser should PUT the bytes for `key`. */
-  async uploadTarget(companyId: number, key: string, mime: string, maxBytes: number): Promise<UploadTarget> {
+  /**
+   * Where the browser should PUT the bytes for `key`. `apiPath` is the API
+   * route that receives local/db uploads (Chat has its own).
+   */
+  async uploadTarget(companyId: number, key: string, mime: string, maxBytes: number, apiPath = '/drive/uploads'): Promise<UploadTarget> {
     this.assertUsable();
     if (this.mode === 's3') {
       const url = await getSignedUrl(
@@ -299,7 +306,7 @@ export class DriveStorage {
       expiresIn: UPLOAD_TTL_S,
     });
     return {
-      url: `/drive/uploads/${token}`,
+      url: `${apiPath}/${token}`,
       method: 'PUT',
       headers: { 'Content-Type': 'application/octet-stream' },
       via_api: true,

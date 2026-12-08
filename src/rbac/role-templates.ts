@@ -51,6 +51,7 @@ export const ROLE_TEMPLATES: readonly RoleTemplate[] = [
       ...crud('tasks', ['view', 'create', 'manage']),
       ...crud('crm', ['view', 'create', 'manage']),
       ...crud('drive', ['view', 'create', 'update']),
+      'connect.use',
     ],
   },
   {
@@ -72,6 +73,7 @@ export const ROLE_TEMPLATES: readonly RoleTemplate[] = [
       'attendance.view',
       ...crud('tasks', ['view', 'create']),
       ...crud('drive', ['view', 'create']),
+      'connect.use',
     ],
   },
   {
@@ -91,6 +93,7 @@ export const ROLE_TEMPLATES: readonly RoleTemplate[] = [
       'drive.view',
       'ai_agent.view',
       'ai_agent.use',
+      'connect.use',
     ],
   },
   {
@@ -107,6 +110,7 @@ export const ROLE_TEMPLATES: readonly RoleTemplate[] = [
       ...crud('tasks', ['view', 'create']),
       'drive.view',
       'crm.view',
+      'connect.use',
     ],
   },
   {

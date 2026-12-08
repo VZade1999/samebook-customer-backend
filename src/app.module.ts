@@ -30,6 +30,7 @@ import { CompanyModulesModule } from './company-modules/company-modules.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { PurchasesModule } from './purchases/purchases.module';
 import { AccountsModule } from './accounts/accounts.module';
+import { ConnectModule } from './connect/connect.module';
 import { DocumentSeriesModule } from './document-series/document-series.module';
 import { DocumentLinksModule } from './document-links/document-links.module';
 import { AccessModule } from './rbac/access.module';
@@ -83,6 +84,7 @@ const ignoreLoadEnvFile = !(!NODE_ENV || NODE_ENV === 'local');
     DashboardModule,
     PurchasesModule,
     AccountsModule,
+    ConnectModule,
   ],
   //controllers: [AppController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerBehindProxyGuard }],

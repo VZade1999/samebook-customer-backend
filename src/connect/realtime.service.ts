@@ -1,0 +1,94 @@
+import { Injectable } from '@nestjs/common';
+import { createHmac } from 'crypto';
+import * as jwt from 'jsonwebtoken';
+import { AppLogger } from '../common/logger/logger.service';
+
+/**
+ * The live side of Chat & Meetings. The backend runs on Vercel, which can't
+ * hold open connections, so a small Cloudflare Worker (realtime-worker/)
+ * keeps everyone's WebSocket and this service only:
+ *  - hands the browser a short-lived token to connect with, and
+ *  - asks the Worker to push an event to some people of one company.
+ * The database stays the truth: if the Worker is unset, down or over its
+ * free daily limit, nothing is lost; the page just catches up on refresh.
+ *
+ * Env: REALTIME_URL (https://…workers.dev) and REALTIME_SECRET (shared with
+ * the Worker: `wrangler secret put REALTIME_SECRET`).
+ */
+export interface RealtimeEvent {
+  t: string;
+  [k: string]: unknown;
+}
+
+const TOKEN_TTL_S = 10 * 60;
+const PUBLISH_TIMEOUT_MS = 2500;
+
+@Injectable()
+export class RealtimeService {
+  private lastFailureLog = 0;
+
+  constructor(private readonly appLogger: AppLogger) {}
+
+  private get base(): string | null {
+    const url = (process.env.REALTIME_URL || '').trim().replace(/\/+$/, '');
+    return /^https?:\/\//.test(url) ? url : null;
+  }
+
+  private get secret(): string | null {
+    const s = (process.env.REALTIME_SECRET || '').trim();
+    return s.length >= 16 ? s : null;
+  }
+
+  get enabled(): boolean {
+    return !!(this.base && this.secret);
+  }
+
+  /** Where and how the browser connects; null when live updates are off. */
+  connectInfo(companyId: number, userId: number): { url: string; token: string; expires_in: number } | null {
+    if (!this.enabled) return null;
+    const token = jwt.sign({ c: Number(companyId), u: Number(userId) }, this.secret!, {
+      algorithm: 'HS256',
+      expiresIn: TOKEN_TTL_S,
+      audience: 'samebook-realtime',
+    });
+    const url = `${this.base!.replace(/^http/, 'ws')}/connect`;
+    return { url, token, expires_in: TOKEN_TTL_S };
+  }
+
+  /**
+   * Pushes one event to these people (only their open tabs in this company).
+   * Never throws: a live update failing must not fail the save behind it.
+   * Awaited by callers, because Vercel may freeze the function once the
+   * response is sent.
+   */
+  async publish(companyId: number, userIds: number[], event: RealtimeEvent): Promise<boolean> {
+    const to = [...new Set(userIds.map(Number))].filter((n) => Number.isInteger(n) && n > 0);
+    if (!this.enabled || !to.length) return false;
+    const body = JSON.stringify({ company_id: Number(companyId), user_ids: to, event });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = createHmac('sha256', this.secret!).update(`${ts}.${body}`).digest('hex');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), PUBLISH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${this.base}/publish`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-sb-ts': ts, 'x-sb-sig': sig },
+        body,
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error(`relay answered ${res.status}`);
+      return true;
+    } catch (err: any) {
+      // At most one log line a minute: a dead relay shouldn't flood the logs.
+      if (Date.now() - this.lastFailureLog > 60_000) {
+        this.lastFailureLog = Date.now();
+        this.appLogger
+          .forContext('RealtimeService', 'publish', { companyId, type: event.t })
+          .warn(`Live update not delivered (${err?.name === 'AbortError' ? 'timeout' : err?.message || err})`);
+      }
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}

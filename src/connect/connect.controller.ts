@@ -1,0 +1,257 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseIntPipe,
+  Patch,
+  Post,
+  Put,
+  Query,
+  Req,
+  Res,
+  UnauthorizedException,
+  UseGuards,
+} from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
+import type { Request, Response } from 'express';
+import { AppLogger } from 'src/common/logger/logger.service';
+import { successRes } from 'src/Util/response.util';
+import { AuthGuard } from 'src/middlewares/auth.guard';
+import { ModuleGuard } from 'src/company-modules/module.guard';
+import { RequireModule } from 'src/company-modules/require-module.decorator';
+import { ChatFilesService } from './chat-files.service';
+import { ChatService } from './chat.service';
+import { ConnectError } from './connect-db';
+import { Actor, CONNECT_MODULE } from './connect.rules';
+
+/** RFC 6266 / 5987 Content-Disposition that survives non-ASCII names. */
+const disposition = (type: 'inline' | 'attachment', filename: string) => {
+  const ascii = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `${type}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+};
+
+/**
+ * Chat & Meetings (the add-on "connect"). Every route needs connect.use (or
+ * connect.manage); the services check that and who is in which chat. Chat is
+ * chatty — a whole office often shares one IP — so it gets a higher request
+ * limit than the app default.
+ */
+@Controller('connect')
+@UseGuards(AuthGuard, ModuleGuard)
+@RequireModule(CONNECT_MODULE)
+@Throttle({ default: { limit: 600, ttl: 60_000 } })
+export class ConnectController {
+  constructor(
+    private readonly chat: ChatService,
+    private readonly files: ChatFilesService,
+    private readonly appLogger: AppLogger,
+  ) {}
+
+  private actor(req: Request): Actor {
+    const u: any = (req as any).user;
+    if (!u?.user_id || !u?.company_id) throw new UnauthorizedException('Please sign in again');
+    return { company_id: Number(u.company_id), user_id: Number(u.user_id), permissions: u.permissions || [] };
+  }
+
+  private async send(res: Response, op: string, fn: () => Promise<any>, message = 'OK') {
+    try {
+      const data = await fn();
+      return successRes(res, message, data);
+    } catch (err: any) {
+      if (err instanceof ConnectError) return res.status(err.status).json({ success: false, message: err.message, data: null });
+      if (err instanceof UnauthorizedException) throw err;
+      // Storage errors carry a status (413 too large, 400 bad part).
+      if (err?.status && err.status < 500) return res.status(err.status).json({ success: false, message: err.message, data: null });
+      this.appLogger.forContext('ConnectController', op).error(`${op} failed`, err);
+      return res.status(500).json({ success: false, message: 'Something went wrong. Try again.', data: null });
+    }
+  }
+
+  // ── setup ──────────────────────────────────────────────────────────────
+
+  @Get('/live')
+  live(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'live', async () => this.chat.liveInfo(this.actor(req)));
+  }
+
+  @Get('/people')
+  people(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'people', () => this.chat.people(this.actor(req)));
+  }
+
+  // ── chats ──────────────────────────────────────────────────────────────
+
+  @Get('/conversations')
+  conversations(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'conversations', () => this.chat.conversations(this.actor(req)));
+  }
+
+  @Get('/unread')
+  unread(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'unread', () => this.chat.unread(this.actor(req)));
+  }
+
+  @Get('/search')
+  search(@Req() req: Request, @Res() res: Response, @Query() q: any) {
+    return this.send(res, 'search', () => this.chat.search(this.actor(req), q));
+  }
+
+  @Get('/admin/conversations')
+  adminConversations(@Req() req: Request, @Res() res: Response, @Query() q: any) {
+    return this.send(res, 'adminConversations', () => this.chat.adminConversations(this.actor(req), q));
+  }
+
+  @Post('/conversations/direct')
+  openDirect(@Req() req: Request, @Res() res: Response, @Body() body: any) {
+    return this.send(res, 'openDirect', () => this.chat.openDirect(this.actor(req), body));
+  }
+
+  @Post('/conversations/group')
+  createGroup(@Req() req: Request, @Res() res: Response, @Body() body: any) {
+    return this.send(res, 'createGroup', () => this.chat.createGroup(this.actor(req), body), 'Group created');
+  }
+
+  @Get('/conversations/:id')
+  conversation(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number) {
+    return this.send(res, 'conversation', () => this.chat.conversation(this.actor(req), id));
+  }
+
+  @Patch('/conversations/:id')
+  updateGroup(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'updateGroup', () => this.chat.updateGroup(this.actor(req), id, body), 'Group updated');
+  }
+
+  @Post('/conversations/:id/members')
+  addMembers(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'addMembers', () => this.chat.addMembers(this.actor(req), id, body), 'Added');
+  }
+
+  @Delete('/conversations/:id/members/:userId')
+  removeMember(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('userId', ParseIntPipe) userId: number,
+  ) {
+    return this.send(res, 'removeMember', () => this.chat.removeMember(this.actor(req), id, userId), 'Removed');
+  }
+
+  @Patch('/conversations/:id/members/:userId')
+  setRole(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('userId', ParseIntPipe) userId: number,
+    @Body() body: any,
+  ) {
+    return this.send(res, 'setRole', () => this.chat.setRole(this.actor(req), id, userId, body), 'Saved');
+  }
+
+  @Patch('/conversations/:id/me')
+  setPrefs(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'setPrefs', () => this.chat.setPrefs(this.actor(req), id, body), 'Saved');
+  }
+
+  // ── messages ───────────────────────────────────────────────────────────
+
+  @Get('/conversations/:id/messages')
+  messages(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Query() q: any) {
+    return this.send(res, 'messages', () => this.chat.messages(this.actor(req), id, q));
+  }
+
+  @Post('/conversations/:id/messages')
+  sendMessage(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'sendMessage', () => this.chat.send(this.actor(req), id, body), 'Sent');
+  }
+
+  @Post('/conversations/:id/read')
+  markRead(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'markRead', () => this.chat.markRead(this.actor(req), id, body));
+  }
+
+  @Patch('/messages/:id')
+  edit(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'edit', () => this.chat.edit(this.actor(req), id, body), 'Edited');
+  }
+
+  @Delete('/messages/:id')
+  remove(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number) {
+    return this.send(res, 'remove', () => this.chat.remove(this.actor(req), id), 'Deleted');
+  }
+
+  @Post('/messages/:id/reactions')
+  react(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'react', () => this.chat.react(this.actor(req), id, body));
+  }
+
+  // ── files ──────────────────────────────────────────────────────────────
+
+  @Post('/uploads/presign')
+  presign(@Req() req: Request, @Res() res: Response, @Body() body: any) {
+    return this.send(res, 'presign', () => this.files.presign(this.actor(req), body));
+  }
+
+  /** db/local storage: the browser PUTs raw bytes here (application/octet-stream). */
+  @Put('/uploads/:token')
+  receive(@Req() req: Request, @Res() res: Response, @Param('token') token: string) {
+    // If the upload is refused before its body was read, close the connection
+    // (and drain what's left) so the client gets the JSON error, not a reset.
+    res.on('finish', () => {
+      if (!req.complete) req.resume();
+    });
+    const original = res.send.bind(res);
+    (res as any).send = (body: any) => {
+      if (!req.complete && !res.headersSent) res.setHeader('Connection', 'close');
+      return original(body);
+    };
+    const part = typeof req.query.part === 'string' ? req.query.part : undefined;
+    return this.send(res, 'receive', () => this.files.receive(this.actor(req), token, req, part), 'Received');
+  }
+
+  @Get('/files/:id/link')
+  link(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Query('inline') inline?: string) {
+    return this.send(res, 'link', () => this.files.link(this.actor(req), id, inline));
+  }
+
+  @Get('/files/:id/download')
+  async download(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('inline') inline?: string,
+    @Query('part') part?: string,
+  ) {
+    try {
+      const d: any = await this.files.download(this.actor(req), id, part);
+      if (d.redirect) return res.redirect(302, d.redirect);
+      if (d.part) {
+        // One 2 MB part of a db-stored file (files never change, so cacheable).
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Length', String(d.part.length));
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+        return res.end(d.part);
+      }
+      const asInline = inline === '1' && d.inlineSafe;
+      res.setHeader('Content-Type', d.mime);
+      res.setHeader('Content-Disposition', disposition(asInline ? 'inline' : 'attachment', d.filename));
+      res.setHeader('Content-Length', String(d.size));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox");
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      d.stream.on('error', (e: any) => {
+        this.appLogger.forContext('ConnectController', 'download', { id }).error('stream failed', e);
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy(e);
+      });
+      d.stream.pipe(res);
+    } catch (err: any) {
+      if (err instanceof ConnectError) return res.status(err.status).json({ success: false, message: err.message, data: null });
+      if (err instanceof UnauthorizedException) throw err;
+      this.appLogger.forContext('ConnectController', 'download').error('download failed', err);
+      return res.status(500).json({ success: false, message: 'Something went wrong. Try again.', data: null });
+    }
+  }
+}
