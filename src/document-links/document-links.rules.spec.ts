@@ -80,6 +80,9 @@ describe('document links rules', () => {
     expect(placeOfSupply({ state: 'MH' }, null)).toEqual({ state: 'MH', code: null });
     expect(placeOfSupply(null, null, '29ABCDE1234F1Z5')).toEqual({ state: 'Karnataka', code: '29' });
     expect(placeOfSupply('not json', null)).toBeNull();
+    // The place of supply saved on the invoice (what its GST split used) wins over the addresses.
+    expect(placeOfSupply({ state: 'Gujarat' }, { state: 'Gujarat' }, null, '27')).toEqual({ state: 'Maharashtra', code: '27' });
+    expect(placeOfSupply({ state: 'Gujarat' }, null, null, '99')).toEqual({ state: 'Gujarat', code: '24' });
   });
 
   it('an invoice trail lists the quotation, its challans and what the invoice prints', () => {

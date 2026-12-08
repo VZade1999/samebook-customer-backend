@@ -60,6 +60,12 @@ shipping_address_id?: number;
   @Type(() => Number)
   place_of_supply_state_id?: number;
 
+  /** Place of supply: a state name ('Maharashtra') or its GST code ('27'). Decides CGST + SGST vs IGST. */
+  @IsOptional()
+  @IsString()
+  @Type(() => String)
+  place_of_supply?: string;
+
   @IsOptional()
   @IsNumber()
   @Type(() => Number)

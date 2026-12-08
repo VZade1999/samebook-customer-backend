@@ -155,6 +155,11 @@ export class DirectInvoiceDto extends BillDatesDto {
   @IsInt()
   issuing_location_id?: number;
 
+  /** Place of supply: a state name ('Maharashtra') or its GST code ('27'). Decides CGST + SGST vs IGST. */
+  @IsOptional()
+  @Allow()
+  place_of_supply?: string;
+
   @IsOptional()
   @Allow()
   business_details_snapshot?: unknown;

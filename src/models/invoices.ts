@@ -55,6 +55,9 @@ export interface invoicesAttributes {
 
   place_of_supply_state_id?: number;
 
+  /** GST state code ('27') that decided CGST + SGST vs IGST. */
+  place_of_supply_code?: string | null;
+
   sub_total?: number;
 
   discount_percent?: number;
@@ -137,6 +140,7 @@ export type invoicesOptionalAttributes =
   | 'notes'
   | 'terms_conditions'
   | 'place_of_supply_state_id'
+  | 'place_of_supply_code'
   | 'sub_total'
   | 'discount_percent'
   | 'discount_amount'
@@ -208,6 +212,9 @@ export class invoices
   terms_conditions?: string;
 
   place_of_supply_state_id?: number;
+
+  /** GST state code ('27') that decided CGST + SGST vs IGST. */
+  place_of_supply_code?: string | null;
 
   sub_total?: number;
 
@@ -360,6 +367,8 @@ export class invoices
         terms_conditions: DataTypes.TEXT,
 
         place_of_supply_state_id: DataTypes.BIGINT,
+
+        place_of_supply_code: { type: DataTypes.CHAR(2), allowNull: true },
 
         sub_total: DataTypes.DECIMAL(15, 2),
 

@@ -29,7 +29,8 @@ import {
   summaryWindow,
   toPaise,
 } from './invoice-insights.rules';
-import { determineTaxType, getStateCodeFromGstin, getStateCodeFromName } from '../common/gst-state.util';
+import { determineTaxType, getStateCodeFromGstin, getStateCodeFromName, placeOfSupplyCode, stateCodeOf } from '../common/gst-state.util';
+import { snapshotState } from '../quotations/quotation-totals.rules';
 import { companyTaxesTransport } from '../common/transport-gst';
 import {
   BILLABLE_QUOTATION_STATUSES,
@@ -767,9 +768,10 @@ export class InvoiceService {
   /**
    * CGST + SGST or IGST, from the seller's GST state (the company, or the
    * branch the invoice is issued under) and the buyer's state. Same rule as
-   * QuotationService.resolveTaxType.
+   * QuotationService.resolveTaxType. The buyer's state is the place of supply
+   * as a GST state code (placeOfSupplyCode).
    */
-  private async taxTypeFor(companyId: number, locationId: number | null, buyerStateName: string | null, transaction?: Transaction) {
+  private async taxTypeFor(companyId: number, locationId: number | null, buyerStateCode: string | null, transaction?: Transaction) {
     let sellerStateCode: string | null = null;
     if (locationId) {
       const location: any = await this.db.db.company_locations.findOne({ where: { id: locationId, company_id: companyId }, transaction });
@@ -780,7 +782,7 @@ export class InvoiceService {
       const company: any = await this.db.db.companies.findByPk(companyId, { attributes: ['id', 'gst_state_code', 'gst_no'], transaction });
       sellerStateCode = company?.gst_state_code || getStateCodeFromGstin(company?.gst_no) || null;
     }
-    return determineTaxType(sellerStateCode, getStateCodeFromName(buyerStateName));
+    return determineTaxType(sellerStateCode, buyerStateCode);
   }
 
   /**
@@ -828,7 +830,13 @@ export class InvoiceService {
       const noShipping = missingAddress(shipping);
       if (noShipping.length) throw new BadRequestException(`The shipping address has no ${orList(noShipping)} — complete it in the customer first`);
 
-      const taxType = await this.taxTypeFor(companyId, Number(body?.issuing_location_id) || null, billing.state || shipping.state || null, transaction);
+      // The place of supply picked on the form wins; else the addresses, else the GSTIN.
+      const chosenPlace = body?.place_of_supply;
+      if (chosenPlace !== undefined && chosenPlace !== null && String(chosenPlace).trim() !== '' && !stateCodeOf(chosenPlace)) {
+        throw new BadRequestException('Choose a valid state for the place of supply');
+      }
+      const placeCode = placeOfSupplyCode({ chosen: chosenPlace, billingState: billing.state, shippingState: shipping.state, gstin: customer.gst_number });
+      const taxType = await this.taxTypeFor(companyId, Number(body?.issuing_location_id) || null, placeCode, transaction);
       const rates = applyTaxType(taxType, { cgst: body?.cgst_percent, sgst: body?.sgst_percent, igst: body?.igst_percent });
       if ([rates.cgst, rates.sgst, rates.igst].some((r) => r < 0 || r > 50)) throw new BadRequestException('Enter a valid GST rate');
 
@@ -884,6 +892,7 @@ export class InvoiceService {
           payment_details_snapshot: deepJson(body?.payment_details_snapshot) || null,
           notes: typeof body?.notes === 'string' ? body.notes.slice(0, 5000) : null,
           terms_conditions: typeof body?.terms_conditions === 'string' ? body.terms_conditions.slice(0, 5000) : null,
+          place_of_supply_code: placeCode,
           sub_total: t.sub_total,
           discount_percent: t.discount_percent,
           discount_amount: t.discount_amount,
@@ -1002,6 +1011,11 @@ export class InvoiceService {
         {
           ...InvoiceMapper.buildInvoicePayload(q, invoiceNumber, { dailySequence, overallSequence }, userId, body || {}),
           ...dispatch.values,
+          // The quotation's tax split carries over, so its place of supply does too
+          // (older quotations: the state their split was worked out from).
+          place_of_supply_code:
+            stateCodeOf(q.place_of_supply_code) ||
+            placeOfSupplyCode({ billingState: snapshotState(q.billing_address_snapshot), shippingState: snapshotState(q.shipping_address_snapshot), gstin: q.customer_gst_number }),
           shipping_address_snapshot: shipping,
           invoice_date: dates.invoiceDate,
           due_date: dates.dueDate,

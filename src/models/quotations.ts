@@ -47,6 +47,9 @@ export interface quotationsAttributes {
 
   place_of_supply_state_id?: number;
 
+  /** GST state code ('27') that decided CGST + SGST vs IGST. */
+  place_of_supply_code?: string | null;
+
   issuing_location_id?: number;
 
   created_by?: number;
@@ -123,6 +126,7 @@ export type quotationsOptionalAttributes =
   | 'notes'
   | 'terms_conditions'
   | 'place_of_supply_state_id'
+  | 'place_of_supply_code'
   | 'issuing_location_id'
   | 'created_by'
   | 'updated_by'
@@ -205,6 +209,9 @@ export class quotations
   terms_conditions?: string;
 
   place_of_supply_state_id?: number;
+
+  /** GST state code ('27') that decided CGST + SGST vs IGST. */
+  place_of_supply_code?: string | null;
 
   issuing_location_id?: number;
 
@@ -410,6 +417,11 @@ export class quotations
 
         place_of_supply_state_id: {
           type: DataTypes.BIGINT,
+          allowNull: true,
+        },
+
+        place_of_supply_code: {
+          type: DataTypes.CHAR(2),
           allowNull: true,
         },
 

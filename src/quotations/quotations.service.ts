@@ -38,6 +38,8 @@ import {
   determineTaxType,
   getStateCodeFromGstin,
   getStateCodeFromName,
+  placeOfSupplyCode,
+  stateCodeOf,
 } from '../common/gst-state.util';
 import { DocumentSeriesService } from '../document-series/document-series.service';
 import { DEFAULT_TZ_MINUTES, addDays, parseTz, todayIn } from '../dashboard/dashboard.rules';
@@ -107,11 +109,12 @@ export class QuotationService {
   // Authoritative CGST/SGST vs IGST determination: never trust the tax split
   // the client sends, always resolve it server-side from the seller's actual
   // GST-registered state (company default, or a specific branch location if
-  // this document is issued under one) vs. the buyer's place of supply.
+  // this document is issued under one) vs. the buyer's place of supply (a GST
+  // state code — see placeOfSupplyCode).
   private async resolveTaxType(
     companyId: number | undefined,
     issuingLocationId: number | undefined | null,
-    buyerStateName: string | undefined | null,
+    buyerStateCode: string | null,
   ): Promise<TaxType> {
     let sellerStateCode: string | null = null;
 
@@ -138,8 +141,13 @@ export class QuotationService {
       }
     }
 
-    const buyerStateCode = getStateCodeFromName(buyerStateName);
     return determineTaxType(sellerStateCode, buyerStateCode);
+  }
+
+  /** A "place of supply" the person sent that isn't a known state (null = fine). */
+  private badPlaceOfSupply(v: unknown): string | null {
+    if (v === undefined || v === null || String(v).trim() === '') return null;
+    return stateCodeOf(v) ? null : 'Choose a valid state for the place of supply';
   }
 
   // Zeroes out whichever of CGST+SGST / IGST doesn't apply to the resolved
@@ -634,6 +642,7 @@ export class QuotationService {
       notes: data.notes,
       terms_conditions: data.terms_conditions,
       place_of_supply_state_id: data.place_of_supply_state_id,
+      place_of_supply_code: (data as any).place_of_supply_code ?? null,
       issuing_location_id: data.issuing_location_id,
       created_by: data.user_id,
       updated_by: data.user_id,
@@ -1272,10 +1281,24 @@ export class QuotationService {
 
       data.shipping_address_snapshot = shippingAddress;
 
+      // The place of supply picked on the form wins — a customer saved without
+      // an address used to be charged IGST even when picked in your state.
+      const badPlace = this.badPlaceOfSupply(data.place_of_supply);
+      if (badPlace) {
+        await transaction.rollback();
+        return { success: false, message: badPlace, data: null };
+      }
+      const placeCode = placeOfSupplyCode({
+        chosen: data.place_of_supply,
+        billingState: billingAddress?.state,
+        shippingState: shippingAddress?.state,
+        gstin: customer.gst_number,
+      });
+      (data as any).place_of_supply_code = placeCode;
       const taxType = await this.resolveTaxType(
         data.company_id,
         data.issuing_location_id,
-        billingAddress?.state || shippingAddress?.state,
+        placeCode,
       );
       const adjustedTax = this.applyTaxType(
         taxType,
@@ -1505,8 +1528,14 @@ export class QuotationService {
         data.igst_percent !== undefined ||
         data.billing_address_id !== undefined ||
         data.shipping_address_id !== undefined ||
-        data.issuing_location_id !== undefined,
+        data.issuing_location_id !== undefined ||
+        data.place_of_supply !== undefined,
       );
+      const badPlace = this.badPlaceOfSupply(data.place_of_supply);
+      if (badPlace) {
+        await transaction.rollback();
+        return { success: false, message: badPlace, data: null };
+      }
 
       if (shouldRecalcTotals) {
         const itemsToRecalc =
@@ -1519,20 +1548,29 @@ export class QuotationService {
                 discount_percent: item.discount_percent,
               }));
 
-        // Saved snapshots come back as JSON text — read them properly, or an
-        // edit that doesn't resend the address judges the customer out-of-state.
-        const buyerStateName =
-          snapshotState((updatePayload as any).billing_address_snapshot) ||
-          snapshotState((updatePayload as any).shipping_address_snapshot) ||
-          snapshotState((quotation as any).billing_address_snapshot) ||
-          snapshotState((quotation as any).shipping_address_snapshot);
+        // The place of supply: the one sent with this edit; else a new address
+        // sent with it; else the one saved; else the saved addresses or the
+        // GSTIN. Saved snapshots come back as JSON text — read them properly,
+        // or an edit that doesn't resend the address judges the customer
+        // out-of-state.
+        const placeCode =
+          stateCodeOf(data.place_of_supply) ||
+          getStateCodeFromName(snapshotState((updatePayload as any).billing_address_snapshot)) ||
+          getStateCodeFromName(snapshotState((updatePayload as any).shipping_address_snapshot)) ||
+          stateCodeOf((quotation as any).place_of_supply_code) ||
+          placeOfSupplyCode({
+            billingState: snapshotState((quotation as any).billing_address_snapshot),
+            shippingState: snapshotState((quotation as any).shipping_address_snapshot),
+            gstin: (updatePayload as any).customer_gst_number ?? quotation.customer_gst_number,
+          });
+        (updatePayload as any).place_of_supply_code = placeCode;
 
         const taxType = await this.resolveTaxType(
           quotation.company_id,
           data.issuing_location_id !== undefined
             ? data.issuing_location_id
             : (quotation as any).issuing_location_id,
-          buyerStateName,
+          placeCode,
         );
 
         const adjustedTax = this.applyTaxType(

@@ -79,7 +79,11 @@ export const placeOfSupply = (
   shipping: unknown,
   billing: unknown,
   buyerGstin?: string | null,
+  /** The place of supply saved on the invoice (what its GST split used) — wins. */
+  savedCode?: string | null,
 ): { state: string; code: string | null } | null => {
+  const saved = text(savedCode);
+  if (saved && GST_STATE_CODES[saved]) return { state: GST_STATE_CODES[saved], code: saved };
   const ship = parseJson(shipping);
   const bill = parseJson(billing);
   const state = text(ship?.state) || text(bill?.state);
@@ -132,6 +136,7 @@ export interface InvoiceRow {
   shipping_address_snapshot?: unknown;
   billing_address_snapshot?: unknown;
   customer_gst_number?: string | null;
+  place_of_supply_code?: string | null;
   quotation_id?: unknown;
   /** Quotations its lines bill (an invoice can bill several). */
   quotation_ids?: number[];
@@ -350,7 +355,7 @@ export const buildTrail = (input: {
       .map((q) => ({ quotation_id: q.id, quotation_number: q.number, lines: balanceByQuotation.get(q.id) as Balance[] })),
     references,
     place_of_supply: focusInvoice
-      ? placeOfSupply(focusInvoice.shipping_address_snapshot, focusInvoice.billing_address_snapshot, focusInvoice.customer_gst_number)
+      ? placeOfSupply(focusInvoice.shipping_address_snapshot, focusInvoice.billing_address_snapshot, focusInvoice.customer_gst_number, focusInvoice.place_of_supply_code)
       : null,
   };
 };

@@ -63,6 +63,27 @@ export function getStateCodeFromName(name?: string | null): string | null {
   return STATE_NAME_TO_CODE[normalized] || null;
 }
 
+/** A state given as its GST code ('27', or 7 for '07') or its name ('Maharashtra'). */
+export function stateCodeOf(v?: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (!s) return null;
+  if (/^\d{1,2}$/.test(s)) {
+    const code = s.padStart(2, '0');
+    return GST_STATE_CODES[code] ? code : null;
+  }
+  return getStateCodeFromName(s);
+}
+
+/**
+ * The place of supply of a quotation or invoice, as a GST state code: the
+ * state picked on the document ("Place of supply"), else the customer's
+ * billing or shipping address state, else the state in their GSTIN. Null when
+ * nothing is known — the split then falls back to IGST (determineTaxType).
+ */
+export function placeOfSupplyCode(p: { chosen?: unknown; billingState?: string | null; shippingState?: string | null; gstin?: string | null }): string | null {
+  return stateCodeOf(p.chosen) || getStateCodeFromName(p.billingState) || getStateCodeFromName(p.shippingState) || getStateCodeFromGstin(p.gstin);
+}
+
 export type TaxType = 'INTRA_STATE' | 'INTER_STATE' | 'NO_GST';
 
 // sellerStateCode null => seller has no GSTIN on record => GST does not apply.

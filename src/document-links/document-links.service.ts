@@ -129,7 +129,7 @@ export class DocumentLinksService {
       const invoiceIds = [...new Set([...(type === 'invoice' ? [id] : []), ...linkedInvoiceIds])];
       const invoices = await this.select<InvoiceRow>(
         `SELECT id, invoice_number, DATE_FORMAT(invoice_date, '%Y-%m-%d') AS invoice_date, DATE_FORMAT(due_date, '%Y-%m-%d') AS due_date,
-                status, grand_total, paid_amount, balance_amount, shipping_address_snapshot, billing_address_snapshot, customer_gst_number, quotation_id,
+                status, grand_total, paid_amount, balance_amount, shipping_address_snapshot, billing_address_snapshot, customer_gst_number, place_of_supply_code, quotation_id,
                 transporter_name, vehicle_number, lr_number, eway_bill_number
            FROM invoices
           WHERE company_id = :c AND (
