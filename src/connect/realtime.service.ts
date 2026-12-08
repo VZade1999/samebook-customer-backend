@@ -29,9 +29,24 @@ export class RealtimeService {
 
   constructor(private readonly appLogger: AppLogger) {}
 
+  private warnedBadUrl = false;
+
   private get base(): string | null {
     const url = (process.env.REALTIME_URL || '').trim().replace(/\/+$/, '');
-    return /^https?:\/\//.test(url) ? url : null;
+    if (!/^https?:\/\//.test(url)) return null;
+    // A common slip: pasting the Cloudflare dashboard link instead of the
+    // Worker's own address (https://<name>.<account>.workers.dev). Browsers
+    // would retry a dead address forever; treat it as "not set" and say so.
+    if (/^https?:\/\/(dash|www)\.cloudflare\.com/i.test(url)) {
+      if (!this.warnedBadUrl) {
+        this.warnedBadUrl = true;
+        this.appLogger
+          .forContext('RealtimeService', 'config', {})
+          .warn('REALTIME_URL is the Cloudflare dashboard link — set it to the Worker address (https://…workers.dev). Live chat is off until then.');
+      }
+      return null;
+    }
+    return url;
   }
 
   private get secret(): string | null {
