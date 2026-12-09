@@ -3,8 +3,33 @@ import { AppLogger } from '../common/logger/logger.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ChatService } from './chat.service';
 import { ConnectDb, ConnectError, bad, notFound, parseMeta } from './connect-db';
-import { Actor, CallAction, CallInfo, RING_SECONDS, callNow, callOf, isDevice, isLiveCall, nextCall } from './connect.rules';
+import {
+  Actor,
+  CallAction,
+  CallInfo,
+  CallMember,
+  GROUP_CALL_MAX,
+  GROUP_RING_SECONDS,
+  RING_SECONDS,
+  callNow,
+  callOf,
+  isDevice,
+  isLiveCall,
+  isSession,
+  joinCall,
+  leaveCall,
+  newGroupCall,
+  nextCall,
+} from './connect.rules';
 import { RealtimeService } from './realtime.service';
+import { SfuClient, SfuError, passKey, readPass, signPass, ticketFor, ticketOk } from './sfu';
+
+/** A group-call member who joined longer ago than this should have sound flowing; if not, their page is gone. */
+const PROBE_AFTER_MS = 45_000;
+const SDP_MAX = 60_000;
+const MID = /^[A-Za-z0-9_-]{1,40}$/;
+const TRACK = /^[a-z0-9-]{1,40}$/;
+const sdpOf = (v: unknown) => (typeof v === 'string' && v.length > 10 && v.length <= SDP_MAX ? v : null);
 
 /** Free and unlimited; enough on most networks. */
 const STUN = { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:443'] };
@@ -33,6 +58,7 @@ export interface IceServer {
 @Injectable()
 export class ChatCallsService {
   private lastTurnFailure = 0;
+  private sfuCache: { sig: string; client: SfuClient; key: Buffer } | null = null;
 
   constructor(
     private readonly db: ConnectDb,
@@ -40,7 +66,20 @@ export class ChatCallsService {
     private readonly live: RealtimeService,
     private readonly notifications: NotificationsService,
     private readonly appLogger: AppLogger,
-  ) {}
+  ) {
+    // Someone taken out of a group (or leaving it) drops out of its call too.
+    this.chat.beforeRemove.push((a, convId, userId) => this.removedFromChat(a, convId, userId));
+  }
+
+  /** The meeting server for group calls, when its app is set (CF_REALTIME_APP_ID + CF_REALTIME_APP_SECRET). */
+  private get sfu(): { client: SfuClient; key: Buffer } | null {
+    const id = (process.env.CF_REALTIME_APP_ID || '').trim();
+    const secret = (process.env.CF_REALTIME_APP_SECRET || '').trim();
+    if (!/^[A-Za-z0-9_-]{8,}$/.test(id) || secret.length < 16) return null;
+    const sig = `${id}:${secret.length}:${secret.slice(-6)}`;
+    if (this.sfuCache?.sig !== sig) this.sfuCache = { sig, client: new SfuClient(id, secret), key: passKey(secret) };
+    return this.sfuCache;
+  }
 
   private get turn(): { id: string; secret: string } | null {
     const id = (process.env.CF_TURN_KEY_ID || '').trim();
@@ -91,6 +130,10 @@ export class ChatCallsService {
       /** A TURN relay is set up (calls connect on strict networks too). */
       relay: !!this.turn,
       ring_seconds: RING_SECONDS,
+      /** Group calls (the meeting server is set up). */
+      group: this.live.enabled && !!this.sfu,
+      group_max: GROUP_CALL_MAX,
+      group_ring_seconds: GROUP_RING_SECONDS,
       ...(this.live.enabled ? {} : { reason: 'Calls need live updates, which aren’t switched on for this server yet.' }),
     };
   }
@@ -101,7 +144,7 @@ export class ChatCallsService {
     if (!isDevice(body?.device)) throw bad('Refresh the page and try again');
     const kind = body?.kind === 'video' ? 'video' : 'voice';
     const acc = await this.chat.memberAccess(a, convId);
-    if (acc.conv.kind !== 'DIRECT') throw bad('Group calls come next — for now, call people one to one');
+    if (acc.conv.kind !== 'DIRECT') throw bad('Use the group call buttons in a group');
     const other = acc.members.find((m) => m.user_id !== Number(a.user_id));
     if (!other) throw bad('There is nobody else in this chat to call');
     if (!other.is_active) throw bad(`${other.name}'s account is switched off, so they can't take calls`);
@@ -158,11 +201,12 @@ export class ChatCallsService {
 
   /** Applies one step to a call, saves it and tells both people. */
   private async act(a: Actor, messageId: number, action: CallAction) {
-    const row = await this.db.one('SELECT id, conversation_id, kind FROM chat_messages WHERE id = :id AND company_id = :c AND deleted_at IS NULL', {
+    const row = await this.db.one('SELECT id, conversation_id, kind, meta FROM chat_messages WHERE id = :id AND company_id = :c AND deleted_at IS NULL', {
       id: messageId,
       c: a.company_id,
     });
     if (!row || row.kind !== 'CALL') throw notFound('Call');
+    if (callOf(parseMeta(row.meta))?.mode === 'sfu') throw bad('This is a group call — join or leave it instead');
     const convId = Number(row.conversation_id);
     const acc = await this.chat.memberAccess(a, convId);
     let before: CallInfo | null = null;
@@ -196,6 +240,315 @@ export class ChatCallsService {
       if (was.status === 'ringing' && (now.status === 'missed' || now.status === 'cancelled')) await this.notifyMissed(a, convId, messageId, now, acc.members);
     }
     return { message, ...(action.do === 'answer' ? { ice_servers: await this.iceServers() } : {}) };
+  }
+
+  // ── group calls ─────────────────────────────────────────────────────────
+
+  private needSfu() {
+    if (!this.live.enabled) throw bad('Calls need live updates, which aren’t switched on for this server yet');
+    const sfu = this.sfu;
+    if (!sfu) throw bad('Group calls aren’t set up on this server yet');
+    return sfu;
+  }
+
+  /** Cloudflare trouble as an answer for the browser. */
+  private sfuFailed(err: unknown): never {
+    if (err instanceof SfuError) throw new ConnectError(err.status, err.message);
+    throw err;
+  }
+
+  /**
+   * Starts a call in a group, or joins the one already going there (two
+   * people pressing "call" at once end up in the same call).
+   */
+  startGroup(a: Actor, convId: number, body: any) {
+    return this.enter(a, convId, null, body);
+  }
+
+  /** Joins this group call (from its card in the chat or the ringing pop-up). */
+  async joinGroup(a: Actor, messageId: number, body: any) {
+    const row = await this.db.one(`SELECT conversation_id FROM chat_messages WHERE id = :id AND company_id = :c AND kind = 'CALL' AND deleted_at IS NULL`, {
+      id: messageId,
+      c: a.company_id,
+    });
+    if (!row) throw notFound('Call');
+    return this.enter(a, Number(row.conversation_id), messageId, body);
+  }
+
+  private async enter(a: Actor, convId: number, callId: number | null, body: any) {
+    const sfu = this.needSfu();
+    if (!isDevice(body?.device)) throw bad('Refresh the page and try again');
+    const device: string = body.device;
+    const acc = await this.chat.memberAccess(a, convId);
+    if (acc.conv.kind !== 'GROUP') throw bad('Group calls are for groups — use the call button in a 1-to-1 chat');
+    const me = Number(a.user_id);
+
+    const target = await this.db.one(
+      callId
+        ? `SELECT id, meta FROM chat_messages WHERE id = :k AND conversation_id = :id AND kind = 'CALL' AND deleted_at IS NULL`
+        : `SELECT id, meta FROM chat_messages WHERE conversation_id = :id AND kind = 'CALL' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1`,
+      { id: convId, k: callId },
+    );
+    if (callId && !target) throw notFound('Call');
+
+    // My connection first: it also proves Cloudflare is answering, so an error
+    // about someone else's session below really means that session is gone.
+    let session: string;
+    try {
+      session = await sfu.client.newSession();
+    } catch (err) {
+      this.sfuFailed(err);
+    }
+    // Before locking anything: whose pages have quietly gone (closed without leaving)?
+    const seen = target ? callOf(parseMeta(target.meta)) : null;
+    const dead = seen?.mode === 'sfu' && isLiveCall(seen) ? await this.goneSessions(sfu.client, (seen.members || []).filter((m) => m.u !== me)) : new Set<string>();
+
+    type Outcome = { id: number; created: boolean; ended: boolean; changed: boolean; replaced: CallMember | null };
+    /** A call found empty on the way to starting a new one (its card should say it ended). */
+    const closed: { old: number | null } = { old: null };
+    const out: Outcome = await this.db.tx(async (t) => {
+      // Starting: one at a time per group, so two starts can't make two calls.
+      if (!callId) await this.db.one('SELECT id FROM chat_conversations WHERE id = :id FOR UPDATE', { id: convId }, t);
+      const row = await this.db.one(
+        callId
+          ? `SELECT id, meta FROM chat_messages WHERE id = :k FOR UPDATE`
+          : `SELECT id, meta FROM chat_messages WHERE conversation_id = :id AND kind = 'CALL' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+        { id: convId, k: callId },
+        t,
+      );
+      const meta = parseMeta(row?.meta);
+      const saved = row ? callOf(meta) : null;
+      const now = Date.now();
+      const mine: CallMember = { u: me, d: device, s: session, t: '', at: new Date(now).toISOString() };
+      const save = async (id: number, c: CallInfo) =>
+        this.db.run('UPDATE chat_messages SET meta = :meta WHERE id = :id', { meta: JSON.stringify({ ...meta, call: c }), id }, t);
+
+      if (row && saved?.mode === 'sfu' && saved.status === 'ongoing') {
+        const id = Number(row.id);
+        mine.t = ticketFor(sfu.key, id, session);
+        // Drop the people whose pages have gone; the call may turn out to be over.
+        const pruned = leaveCall(callNow(saved, now), (m) => dead.has(m.s), now, 'lost');
+        if (pruned.status === 'ongoing') {
+          const joined = joinCall(pruned, mine, now);
+          if (typeof joined === 'string') throw new ConnectError(409, joined);
+          await save(id, joined.call);
+          await this.markSeen(convId, me, id, t);
+          return { id, created: false, ended: false, changed: true, replaced: joined.replaced };
+        }
+        await save(id, pruned);
+        if (callId) return { id, created: false, ended: true, changed: true, replaced: null };
+        closed.old = id;
+        // Nobody was really there: start afresh below.
+      } else if (callId) {
+        return { id: callId, created: false, ended: true, changed: false, replaced: null };
+      }
+
+      const id = await this.db.insert(
+        `INSERT INTO chat_messages (company_id, conversation_id, sender_id, kind, body, meta) VALUES (:c, :id, :me, 'CALL', NULL, '{}')`,
+        { c: a.company_id, id: convId, me },
+        t,
+      );
+      mine.t = ticketFor(sfu.key, id, session);
+      const kind = body?.kind === 'video' ? 'video' : 'voice';
+      await this.db.run('UPDATE chat_messages SET meta = :meta WHERE id = :id', { meta: JSON.stringify({ call: newGroupCall(kind, mine, now) }), id }, t);
+      await this.db.run('UPDATE chat_conversations SET last_message_id = :m, last_message_at = NOW() WHERE id = :id', { m: id, id: convId }, t);
+      await this.markSeen(convId, me, id, t);
+      return { id, created: true, ended: false, changed: true, replaced: null };
+    });
+
+    const [message] = await this.chat.messagesByIds(a, convId, [out.id]);
+    const everyone = acc.members.map((m) => m.user_id);
+    if (closed.old) {
+      const [old] = await this.chat.messagesByIds(a, convId, [closed.old]);
+      if (old) await this.live.publish(a.company_id, everyone, { t: 'msg.edit', conversation_id: convId, message: old });
+    }
+    if (out.created) {
+      // The others' open tabs ring when this arrives.
+      await this.live.publish(a.company_id, everyone, {
+        t: 'msg.new',
+        conversation_id: convId,
+        conversation: { kind: 'GROUP', title: acc.conv.title || null },
+        message,
+      });
+    } else if (out.changed) {
+      await this.live.publish(a.company_id, everyone, { t: 'msg.edit', conversation_id: convId, message });
+    }
+    if (out.ended) return { ended: true, message };
+    // Joined again from another tab: the old one stops receiving at once.
+    if (out.replaced && out.replaced.s !== session) await this.cutOff(sfu.client, out.replaced.s);
+    return { ended: false, message, session_id: session, ...signPass(sfu.key, { c: a.company_id, k: out.id, u: me, s: session }), ice_servers: await this.iceServers() };
+  }
+
+  /** Leaving a group call (this tab, or every tab of mine when no device is given). */
+  async leaveGroup(a: Actor, messageId: number, body: any) {
+    const device = isDevice(body?.device) ? body.device : null;
+    const how = body?.reason === 'lost' ? 'lost' : 'hangup';
+    const row = await this.db.one(`SELECT conversation_id FROM chat_messages WHERE id = :id AND company_id = :c AND kind = 'CALL' AND deleted_at IS NULL`, {
+      id: messageId,
+      c: a.company_id,
+    });
+    if (!row) throw notFound('Call');
+    const convId = Number(row.conversation_id);
+    const acc = await this.chat.memberAccess(a, convId);
+    const me = Number(a.user_id);
+    let gone: CallMember[] = [];
+    const changed = await this.db.tx(async (t) => {
+      const locked = await this.db.one('SELECT meta FROM chat_messages WHERE id = :id FOR UPDATE', { id: messageId }, t);
+      const meta = parseMeta(locked?.meta);
+      const c = callOf(meta);
+      if (!c || c.mode !== 'sfu') throw notFound('Group call');
+      const mine = (m: CallMember) => m.u === me && (!device || m.d === device);
+      gone = (c.members || []).filter(mine);
+      // Only the last person's "lost" counts as lost; anyone else leaving is just leaving.
+      const next = leaveCall(c, mine, Date.now(), how === 'lost' && (c.members || []).every(mine) ? 'lost' : 'hangup');
+      if (next === c) return false;
+      await this.db.run('UPDATE chat_messages SET meta = :meta WHERE id = :id', { meta: JSON.stringify({ ...meta, call: next }), id: messageId }, t);
+      return true;
+    });
+    const [message] = await this.chat.messagesByIds(a, convId, [messageId]);
+    if (changed) await this.live.publish(a.company_id, acc.members.map((m) => m.user_id), { t: 'msg.edit', conversation_id: convId, message });
+    // Gone means gone: a page that "left" can't keep listening.
+    const sfu = this.sfu;
+    if (sfu) for (const m of gone) await this.cutOff(sfu.client, m.s);
+    return { message };
+  }
+
+  /** A fresh call pass (they last 30 minutes) — only while this tab is still in the call. */
+  async renewPass(a: Actor, messageId: number, body: any) {
+    const sfu = this.needSfu();
+    const row = await this.db.one(`SELECT conversation_id, meta FROM chat_messages WHERE id = :id AND company_id = :c AND kind = 'CALL' AND deleted_at IS NULL`, {
+      id: messageId,
+      c: a.company_id,
+    });
+    if (!row) throw notFound('Call');
+    await this.chat.memberAccess(a, Number(row.conversation_id));
+    const c = callOf(parseMeta(row.meta));
+    const mine = c && c.mode === 'sfu' && isLiveCall(c) ? (c.members || []).find((m) => m.u === Number(a.user_id) && m.d === body?.device) : null;
+    if (!mine) throw new ConnectError(410, "You're no longer in this call");
+    return signPass(sfu.key, { c: a.company_id, k: messageId, u: Number(a.user_id), s: mine.s });
+  }
+
+  /**
+   * The browser's requests for the meeting server, passed on. No database:
+   * the call pass says which call and session this is, and a ticket from the
+   * roster says each session pulled from is in that same call.
+   */
+  async media(a: Actor, op: string, body: any) {
+    const sfu = this.needSfu();
+    const pass = readPass(sfu.key, body?.pass);
+    if (!pass || pass.c !== Number(a.company_id) || pass.u !== Number(a.user_id) || !isSession(pass.s)) {
+      // 419, not 401: a 401 would make the page refresh its sign-in.
+      throw new ConnectError(419, 'Your call pass has run out — reconnecting');
+    }
+    try {
+      switch (op) {
+        case 'push': {
+          const sdp = sdpOf(body?.sdp);
+          const tracks = Array.isArray(body?.tracks) ? body.tracks : [];
+          if (!sdp || !tracks.length || tracks.length > 4 || !tracks.every((t: any) => MID.test(String(t?.mid)) && TRACK.test(String(t?.name)))) {
+            throw bad('Bad call set-up — refresh the page');
+          }
+          const r = await sfu.client.push(pass.s, sdp, tracks.map((t: any) => ({ mid: String(t.mid), trackName: String(t.name) })));
+          return { sdp: r.sessionDescription?.sdp || null, tracks: (r.tracks || []).map((t) => ({ mid: t.mid, name: t.trackName, error: t.errorCode || null })) };
+        }
+        case 'pull': {
+          const want = Array.isArray(body?.tracks) ? body.tracks : [];
+          if (!want.length || want.length > GROUP_CALL_MAX * 3) throw bad('Bad call set-up — refresh the page');
+          for (const t of want) {
+            if (!isSession(t?.session) || t.session === pass.s || !TRACK.test(String(t?.name))) throw bad('Bad call set-up — refresh the page');
+            if (!ticketOk(sfu.key, pass.k, t.session, t.ticket)) throw new ConnectError(403, 'That person isn’t in your call');
+          }
+          const r = await sfu.client.pull(
+            pass.s,
+            want.map((t: any) => ({ sessionId: t.session, trackName: String(t.name) })),
+          );
+          return {
+            renegotiate: !!r.requiresImmediateRenegotiation,
+            sdp: r.sessionDescription?.type === 'offer' ? r.sessionDescription.sdp : null,
+            tracks: (r.tracks || []).map((t) => ({ mid: t.mid || null, session: t.sessionId || null, name: t.trackName || null, error: t.errorCode || null })),
+          };
+        }
+        case 'answer': {
+          const sdp = sdpOf(body?.sdp);
+          if (!sdp) throw bad('Bad call set-up — refresh the page');
+          await sfu.client.renegotiate(pass.s, sdp);
+          return {};
+        }
+        case 'close': {
+          const sdp = sdpOf(body?.sdp);
+          const mids = Array.isArray(body?.mids) ? body.mids.map(String) : [];
+          if (!sdp || !mids.length || mids.length > 64 || !mids.every((m: string) => MID.test(m))) throw bad('Bad call set-up — refresh the page');
+          const r = await sfu.client.close(pass.s, mids, sdp);
+          return { sdp: r.sessionDescription?.sdp || null };
+        }
+        default:
+          throw notFound('Call step');
+      }
+    } catch (err) {
+      return this.sfuFailed(err);
+    }
+  }
+
+  /** Sessions (of these people) that have stopped: nothing live on the meeting server any more. */
+  private async goneSessions(client: SfuClient, members: CallMember[]): Promise<Set<string>> {
+    const now = Date.now();
+    const old = members.filter((m) => now - (Date.parse(m.at) || now) > PROBE_AFTER_MS);
+    const gone = new Set<string>();
+    await Promise.all(
+      old.map(async (m) => {
+        try {
+          const s = await client.session(m.s);
+          if (!s || !s.tracks.some((t) => t.location === 'local' && t.status === 'active')) gone.add(m.s);
+        } catch {
+          // Cloudflare didn't answer: keep them (better a stale face than cutting someone off).
+        }
+      }),
+    );
+    return gone;
+  }
+
+  /** Stops everything a session sends and receives (it left, or was replaced or removed). Never throws. */
+  private async cutOff(client: SfuClient, session: string) {
+    try {
+      const s = await client.session(session);
+      const mids = (s?.tracks || []).filter((t) => t.mid && t.status !== 'inactive').map((t) => String(t.mid));
+      if (mids.length) await client.close(session, mids, null);
+    } catch {
+      // Already gone, or Cloudflare is slow: its tracks stop by themselves within a minute.
+    }
+  }
+
+  /** Someone leaving a group (or taken out of it) leaves its call too. */
+  private async removedFromChat(a: Actor, convId: number, userId: number) {
+    const last = await this.db.one(`SELECT id, meta FROM chat_messages WHERE conversation_id = :id AND kind = 'CALL' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1`, { id: convId });
+    const c = last ? callOf(parseMeta(last.meta)) : null;
+    if (!c || c.mode !== 'sfu' || !isLiveCall(c) || !(c.members || []).some((m) => m.u === Number(userId))) return;
+    const id = Number(last.id);
+    let gone: CallMember[] = [];
+    await this.db.tx(async (t) => {
+      const locked = await this.db.one('SELECT meta FROM chat_messages WHERE id = :id FOR UPDATE', { id }, t);
+      const meta = parseMeta(locked?.meta);
+      const now = callOf(meta);
+      if (!now) return;
+      gone = (now.members || []).filter((m) => m.u === Number(userId));
+      const next = leaveCall(now, (m) => m.u === Number(userId));
+      if (next !== now) await this.db.run('UPDATE chat_messages SET meta = :meta WHERE id = :id', { meta: JSON.stringify({ ...meta, call: next }), id }, t);
+    });
+    const [message] = await this.chat.messagesByIds(a, convId, [id]);
+    const members = await this.chat.memberAccess(a, convId).catch(() => null);
+    const to = new Set([...(members?.members || []).map((m) => m.user_id), Number(userId)]);
+    await this.live.publish(a.company_id, [...to], { t: 'msg.edit', conversation_id: convId, message });
+    const sfu = this.sfu;
+    if (sfu) for (const m of gone) await this.cutOff(sfu.client, m.s);
+  }
+
+  /** Joining or answering means you've seen the call. */
+  private markSeen(convId: number, userId: number, messageId: number, t: any) {
+    return this.db.run(
+      'UPDATE chat_members SET last_read_message_id = GREATEST(last_read_message_id, :m) WHERE conversation_id = :id AND user_id = :me',
+      { m: messageId, id: convId, me: userId },
+      t,
+    );
   }
 
   /**

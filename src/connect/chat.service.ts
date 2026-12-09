@@ -63,6 +63,9 @@ const UNREAD_SQL = `(SELECT COUNT(*) FROM chat_messages z
 
 @Injectable()
 export class ChatService {
+  /** Run before someone leaves or is taken out of a group (calls hang up for them). Never blocks the removal. */
+  readonly beforeRemove: ((a: Actor, convId: number, userId: number) => Promise<void>)[] = [];
+
   constructor(
     private readonly db: ConnectDb,
     private readonly files: ChatFilesService,
@@ -465,6 +468,7 @@ export class ChatService {
     const me = await this.myName(a);
     const leaving = target.user_id === Number(a.user_id);
     const heir = target.role === 'OWNER' ? nextOwner(acc.members, target.user_id) : null;
+    for (const hook of this.beforeRemove) await hook(a, convId, target.user_id).catch(() => undefined);
     const msgId = await this.db.tx(async (t) => {
       await this.db.run('UPDATE chat_members SET left_at = NOW(), pinned = 0 WHERE conversation_id = :id AND user_id = :u', { id: convId, u: target.user_id }, t);
       let m = await this.systemMessage(a, convId, leaving ? `${me} left the group` : `${me} removed ${target.name}`, t);

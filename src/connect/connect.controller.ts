@@ -129,6 +129,38 @@ export class ConnectController {
     return this.send(res, 'endCall', () => this.calls.end(this.actor(req), id, body || {}));
   }
 
+  /** Group calls: start one in a group (or join the one already going). */
+  @Post('/conversations/:id/group-calls')
+  startGroupCall(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'startGroupCall', () => this.calls.startGroup(this.actor(req), id, body));
+  }
+
+  @Post('/calls/:id/join')
+  joinGroupCall(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'joinGroupCall', () => this.calls.joinGroup(this.actor(req), id, body));
+  }
+
+  @Post('/calls/:id/leave')
+  leaveGroupCall(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'leaveGroupCall', () => this.calls.leaveGroup(this.actor(req), id, body || {}));
+  }
+
+  @Post('/calls/:id/pass')
+  renewCallPass(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'renewCallPass', () => this.calls.renewPass(this.actor(req), id, body || {}));
+  }
+
+  /**
+   * Group calls: the browser's sound and video set-up, passed on to the
+   * meeting server (push / pull / answer / close). No database here; a whole
+   * office in one call shares an IP, hence the higher limit.
+   */
+  @Post('/media/:op')
+  @Throttle({ default: { limit: 1500, ttl: 60_000 } })
+  media(@Req() req: Request, @Res() res: Response, @Param('op') op: string, @Body() body: any) {
+    return this.send(res, 'media', () => this.calls.media(this.actor(req), op, body || {}));
+  }
+
   // ── business records ───────────────────────────────────────────────────
 
   /** The "#" picker: quotations, invoices, customers and tasks this person may link. */

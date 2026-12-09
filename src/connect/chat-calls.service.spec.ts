@@ -5,7 +5,7 @@ import { ChatCallsService } from './chat-calls.service';
 describe('call network addresses (STUN / TURN)', () => {
   const warn = jest.fn();
   const logger: any = { forContext: () => ({ warn }) };
-  const make = () => new ChatCallsService({} as any, {} as any, {} as any, {} as any, logger);
+  const make = () => new ChatCallsService({} as any, { beforeRemove: [] } as any, {} as any, {} as any, logger);
   const env = { ...process.env };
   const realFetch = global.fetch;
 

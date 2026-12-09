@@ -241,7 +241,8 @@ export const isDevice = (v: unknown): v is string => typeof v === 'string' && /^
 
 export interface CallInfo {
   kind: CallKind;
-  mode: 'p2p';
+  /** p2p = 1-to-1, browser to browser; sfu = group call through Cloudflare's meeting server. */
+  mode: 'p2p' | 'sfu';
   status: CallStatus;
   /** Who started it. */
   by: number;
@@ -254,6 +255,25 @@ export interface CallInfo {
   reason?: string | null;
   /** Which tab on each side, for routing the set-up. */
   devices?: { caller?: string | null; callee?: string | null };
+  /** Group calls: who is in the call right now. */
+  members?: CallMember[];
+  /** Group calls: everyone who joined at some point, in order. */
+  joined?: number[];
+  /** Group calls: the most people in the call at once. */
+  peak?: number;
+}
+
+/** Someone in a group call: their tab and their connection on the meeting server. */
+export interface CallMember {
+  u: number;
+  /** Their tab (DEVICE). */
+  d: string;
+  /** Their session on the meeting server. */
+  s: string;
+  /** Lets the others in this call receive this session's sound and video (see sfu.ts). */
+  t: string;
+  /** When they joined. */
+  at: string;
 }
 
 const CALL_STATUSES: CallStatus[] = ['ringing', 'ongoing', 'ended', 'missed', 'declined', 'cancelled', 'failed'];
@@ -262,7 +282,16 @@ const CALL_STATUSES: CallStatus[] = ['ringing', 'ongoing', 'ended', 'missed', 'd
 export const callOf = (meta: Record<string, any> | null | undefined): CallInfo | null => {
   const c = meta?.call;
   if (!c || typeof c !== 'object' || !CALL_STATUSES.includes(c.status) || !posInt(c.by)) return null;
-  return { ...c, kind: c.kind === 'video' ? 'video' : 'voice', mode: 'p2p', by: Number(c.by) };
+  const out: CallInfo = { ...c, kind: c.kind === 'video' ? 'video' : 'voice', mode: c.mode === 'sfu' ? 'sfu' : 'p2p', by: Number(c.by) };
+  if (out.mode === 'sfu') {
+    const members: CallMember[] = (Array.isArray(c.members) ? c.members : [])
+      .filter((m: any) => m && posInt(m.u) && isDevice(m.d) && isSession(m.s) && typeof m.t === 'string')
+      .map((m: any) => ({ u: Number(m.u), d: m.d, s: m.s, t: m.t, at: String(m.at || '') }));
+    out.members = members;
+    out.joined = (Array.isArray(c.joined) ? c.joined : []).filter((u: unknown) => posInt(u)).map(Number);
+    out.peak = Math.max(Number(c.peak) || 0, members.length);
+  }
+  return out;
 };
 
 const ms = (iso: unknown) => {
@@ -276,6 +305,10 @@ export const callNow = (c: CallInfo, now = Date.now()): CallInfo => {
     return { ...c, status: 'missed', reason: c.reason || 'no_answer' };
   }
   if (c.status === 'ongoing' && now - (ms(c.answered_at) ?? ms(c.started_at) ?? now) > ONGOING_STALE_HOURS * 3600 * 1000) {
+    return { ...c, status: 'ended', reason: c.reason || 'lost', duration: c.duration ?? null, ...(c.mode === 'sfu' ? { members: [] } : {}) };
+  }
+  // A group call with nobody left in it is over.
+  if (c.mode === 'sfu' && c.status === 'ongoing' && !(c.members || []).length) {
     return { ...c, status: 'ended', reason: c.reason || 'lost', duration: c.duration ?? null };
   }
   return c;
@@ -291,6 +324,7 @@ export type CallAction = { do: 'answer'; device: string } | { do: 'decline'; bus
  * person answers, declines or hangs up. Ending an ended call is a no-op.
  */
 export const nextCall = (c0: CallInfo, action: CallAction, actor: number, now = Date.now()): CallInfo | string => {
+  if (c0.mode === 'sfu') return 'This is a group call — join or leave it instead';
   const c = callNow(c0, now);
   const at = new Date(now).toISOString();
   const caller = Number(actor) === Number(c.by);
@@ -340,6 +374,11 @@ export const callLine = (c: CallInfo, viewer: number): string => {
   const icon = n.kind === 'video' ? '📹' : '📞';
   const what = n.kind === 'video' ? 'video call' : 'voice call';
   const mine = Number(viewer) === Number(n.by);
+  if (n.mode === 'sfu') {
+    const Kind = n.kind === 'video' ? 'Video call' : 'Voice call';
+    if (n.status === 'ongoing') return `${icon} ${Kind} · ${(n.members || []).length} in call`;
+    return `${icon} ${Kind}${n.duration != null ? ` · ${durationText(n.duration)}` : ''}`;
+  }
   switch (n.status) {
     case 'ringing':
       return `${icon} ${mine ? 'Calling…' : `Incoming ${what}`}`;
@@ -355,6 +394,72 @@ export const callLine = (c: CallInfo, viewer: number): string => {
     case 'cancelled':
       return mine ? `${icon} ${n.kind === 'video' ? 'Video' : 'Voice'} call · no answer` : `${icon} Missed ${what}`;
   }
+};
+
+// ── Group calls (step 3, item 15) ───────────────────────────────────────────
+// Everyone connects to Cloudflare's meeting server (SFU), not to each other.
+// The call is live from the moment someone starts it; others in the group can
+// join while anyone is in it, and it ends when the last person leaves.
+
+/** The most people in one group call (each one receives everyone else's video). */
+export const GROUP_CALL_MAX = 12;
+/** How long other people's tabs ring when a group call starts. */
+export const GROUP_RING_SECONDS = 30;
+/** A meeting-server session id (32 hex characters; a little leeway). */
+export const isSession = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(v);
+
+/** A new group call with its first person in it. */
+export const newGroupCall = (kind: CallKind, me: CallMember, now = Date.now()): CallInfo => ({
+  kind,
+  mode: 'sfu',
+  status: 'ongoing',
+  by: me.u,
+  started_at: new Date(now).toISOString(),
+  members: [me],
+  joined: [me.u],
+  peak: 1,
+});
+
+/**
+ * Someone joins. One tab per person: joining from another tab or device
+ * takes over from the old one (returned as `replaced`, so it can be cut off).
+ */
+export const joinCall = (c0: CallInfo, me: CallMember, now = Date.now()): { call: CallInfo; replaced: CallMember | null } | string => {
+  if (c0.mode !== 'sfu') return "This isn't a group call";
+  const c = callNow(c0, now);
+  if (c.status !== 'ongoing') return 'This call has ended';
+  const members = c.members || [];
+  const replaced = members.find((m) => m.u === me.u) || null;
+  const others = members.filter((m) => m.u !== me.u);
+  if (others.length >= GROUP_CALL_MAX) return `This call is full — up to ${GROUP_CALL_MAX} people can be in a call`;
+  const joined = c.joined || [];
+  const next = [...others, me];
+  return {
+    call: { ...c, members: next, joined: joined.includes(me.u) ? joined : [...joined, me.u], peak: Math.max(c.peak || 0, next.length) },
+    replaced,
+  };
+};
+
+/**
+ * People leave (those `gone` picks). The last one out ends the call; its
+ * length runs from the start. 'lost' = everyone's page closed without saying
+ * so, so we can't know when it really stopped (no length).
+ */
+export const leaveCall = (c0: CallInfo, gone: (m: CallMember) => boolean, now = Date.now(), how: 'hangup' | 'lost' = 'hangup'): CallInfo => {
+  if (c0.mode !== 'sfu' || c0.status !== 'ongoing') return c0;
+  const members = c0.members || [];
+  const left = members.filter((m) => !gone(m));
+  if (left.length === members.length) return c0;
+  if (left.length) return { ...c0, members: left };
+  const from = ms(c0.started_at) ?? now;
+  return {
+    ...c0,
+    status: 'ended',
+    members: [],
+    ended_at: new Date(now).toISOString(),
+    duration: how === 'lost' ? null : Math.max(0, Math.round((now - from) / 1000)),
+    reason: how,
+  };
 };
 
 /** A short one-line preview for the chats list and notifications. */

@@ -1,6 +1,11 @@
 import {
   Actor,
   CallInfo,
+  CallMember,
+  GROUP_CALL_MAX,
+  joinCall,
+  leaveCall,
+  newGroupCall,
   callLine,
   callNow,
   callOf,
@@ -243,6 +248,70 @@ describe('connect rules', () => {
       expect(isDevice('tab_1234')).toBe(true);
       expect(isDevice('x')).toBe(false);
       expect(isDevice('<script>')).toBe(false);
+    });
+  });
+
+  describe('group calls', () => {
+    const T0 = Date.parse('2026-12-09T10:00:00Z');
+    const at = (sec: number) => T0 + sec * 1000;
+    const person = (u: number, d = `tab${u}abcdef`): CallMember => ({ u, d, s: `sess${u}`.padEnd(32, '0'), t: 'ticket', at: new Date(T0).toISOString() });
+
+    it('starts with the caller in it and lets others join', () => {
+      const c = newGroupCall('voice', person(1), T0);
+      expect(c).toMatchObject({ mode: 'sfu', status: 'ongoing', by: 1, joined: [1], peak: 1 });
+      const j = joinCall(c, person(2), at(10)) as { call: CallInfo; replaced: CallMember | null };
+      expect(j.call.members!.map((m) => m.u)).toEqual([1, 2]);
+      expect(j.call.joined).toEqual([1, 2]);
+      expect(j.call.peak).toBe(2);
+      expect(j.replaced).toBeNull();
+      expect(callLine(j.call, 3)).toBe('📞 Voice call · 2 in call');
+    });
+
+    it('joining again from another tab takes over from the old tab', () => {
+      const c = (joinCall(newGroupCall('video', person(1), T0), person(2), at(5)) as any).call as CallInfo;
+      const again = joinCall(c, person(2, 'phoneTab99'), at(20)) as { call: CallInfo; replaced: CallMember | null };
+      expect(again.call.members!.map((m) => m.d)).toEqual(['tab1abcdef', 'phoneTab99']);
+      expect(again.replaced?.d).toBe('tab2abcdef');
+      expect(again.call.joined).toEqual([1, 2]);
+    });
+
+    it('is full at the limit, and a finished call cannot be joined', () => {
+      let c = newGroupCall('voice', person(1), T0);
+      for (let u = 2; u <= GROUP_CALL_MAX; u++) c = (joinCall(c, person(u), at(u)) as any).call;
+      expect(c.members).toHaveLength(GROUP_CALL_MAX);
+      expect(joinCall(c, person(99), at(60))).toMatch(/full/);
+      const ended = leaveCall(c, () => true, at(600));
+      expect(joinCall(ended, person(99), at(601))).toBe('This call has ended');
+      expect(joinCall({ ...c, mode: 'p2p' }, person(99), at(60))).toBe("This isn't a group call");
+    });
+
+    it('the last one out ends it, with its length from the start', () => {
+      const c = (joinCall(newGroupCall('voice', person(1), T0), person(2), at(5)) as any).call as CallInfo;
+      const one = leaveCall(c, (m) => m.u === 1, at(100));
+      expect(one.status).toBe('ongoing');
+      expect(one.members!.map((m) => m.u)).toEqual([2]);
+      expect(leaveCall(one, (m) => m.u === 7, at(120))).toBe(one); // not in it: no change
+      const done = leaveCall(one, (m) => m.u === 2, at(750));
+      expect(done).toMatchObject({ status: 'ended', duration: 750, members: [], reason: 'hangup' });
+      expect(callLine(done, 1)).toBe('📞 Voice call · 12:30');
+      expect(leaveCall(done, () => true, at(800))).toBe(done);
+    });
+
+    it('pages that closed without leaving: no length; a forgotten call is over', () => {
+      const c = newGroupCall('video', person(1), T0);
+      expect(leaveCall(c, () => true, at(300), 'lost')).toMatchObject({ status: 'ended', duration: null, reason: 'lost' });
+      expect(callNow(c, at(7 * 3600))).toMatchObject({ status: 'ended', members: [] });
+      expect(callNow({ ...c, members: [] }, at(10)).status).toBe('ended');
+      expect(isLiveCall(c, at(60))).toBe(true);
+      expect(nextCall(c, { do: 'end' }, 1, at(10))).toMatch(/group call/);
+    });
+
+    it('reads group calls back safely (bad members are dropped)', () => {
+      const raw = { call: { mode: 'sfu', status: 'ongoing', by: 1, kind: 'voice', started_at: 'x', members: [person(1), { u: 2, d: '<bad>', s: 'x', t: 1 }, null], joined: [1, 'z', 2] } };
+      const c = callOf(raw)!;
+      expect(c.members!.map((m) => m.u)).toEqual([1]);
+      expect(c.joined).toEqual([1, 2]);
+      expect(callOf({ call: { ...raw.call, mode: 'weird' } })!.mode).toBe('p2p');
     });
   });
 
