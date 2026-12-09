@@ -291,7 +291,14 @@ export class ChatService {
       pinned: false,
       muted: false,
       ...(acc.me ? await this.myPrefs(convId, a.user_id) : {}),
+      /** This chat belongs to a scheduled meeting (its page shows the time, notes and Join). */
+      meeting_id: c.kind === 'GROUP' ? await this.meetingOf(convId) : null,
     };
+  }
+
+  private async meetingOf(convId: number): Promise<number | null> {
+    const r = await this.db.one('SELECT id FROM meetings WHERE conversation_id = :id ORDER BY cancelled_at IS NULL DESC, id DESC LIMIT 1', { id: convId });
+    return r ? Number(r.id) : null;
   }
 
   private async myPrefs(convId: number, userId: number) {
@@ -370,6 +377,94 @@ export class ChatService {
     await this.db.run('UPDATE chat_members SET last_read_message_id = :m WHERE conversation_id = :id AND user_id = :me', { m: msgId, id, me: a.user_id });
     await this.live.publish(a.company_id, [a.user_id, ...added], { t: 'conv.new', conversation_id: id });
     return this.conversation(a, id);
+  }
+
+  // ── meeting chats (step 4) ──────────────────────────────────────────────
+
+  /** Colleagues who can be invited (id → name): active, in this company. */
+  peopleByIds(a: Actor, ids: number[]) {
+    return this.chatters(a, ids);
+  }
+
+  /** The organiser's name. */
+  nameOf(a: Actor) {
+    return this.myName(a);
+  }
+
+  /** A meeting's own chat: the organiser (owner) and the invited colleagues. */
+  async meetingChat(a: Actor, title: string, userIds: number[]): Promise<number> {
+    const others = [...new Set(userIds.map(Number))].filter((id) => id && id !== Number(a.user_id)).slice(0, MAX_GROUP_MEMBERS - 1);
+    const name = cleanLine(title, MAX_TITLE) || 'Meeting';
+    const me = await this.myName(a);
+    const { id, msgId } = await this.db.tx(async (t) => {
+      const cid = await this.db.insert(
+        `INSERT INTO chat_conversations (company_id, kind, title, description, color, created_by) VALUES (:c, 'GROUP', :title, 'Meeting chat', :color, :me)`,
+        { c: a.company_id, title: name, color: colorFor(name), me: a.user_id },
+        t,
+      );
+      const everyone = [Number(a.user_id), ...others];
+      const repl: Record<string, unknown> = { id: cid, c: a.company_id, me: a.user_id };
+      everyone.forEach((u, i) => {
+        repl[`u${i}`] = u;
+        repl[`r${i}`] = i === 0 ? 'OWNER' : 'MEMBER';
+      });
+      await this.db.run(
+        `INSERT INTO chat_members (conversation_id, company_id, user_id, role, added_by) VALUES ${everyone.map((_, i) => `(:id, :c, :u${i}, :r${i}, :me)`).join(', ')}`,
+        repl,
+        t,
+      );
+      const mid = await this.systemMessage(a, cid, `${me} scheduled the meeting "${name}"`, t);
+      return { id: cid, msgId: mid };
+    });
+    await this.db.run('UPDATE chat_members SET last_read_message_id = :m WHERE conversation_id = :id AND user_id = :me', { m: msgId, id, me: a.user_id });
+    await this.live.publish(a.company_id, [Number(a.user_id), ...others], { t: 'conv.new', conversation_id: id });
+    return id;
+  }
+
+  /** Keeps a meeting's chat in step with the meeting: its name and who is in it. */
+  async syncMeetingChat(a: Actor, convId: number, title: string, userIds: number[], organizerId: number) {
+    const conv = await this.db.one('SELECT id, title, last_message_id FROM chat_conversations WHERE id = :id AND company_id = :c', { id: convId, c: a.company_id });
+    if (!conv) return;
+    const members = await this.members(convId);
+    const want = new Set([Number(organizerId), ...userIds.map(Number)]);
+    const present = new Set(members.map((m) => m.user_id));
+    const ok = await this.chatters(a, [...want].filter((id) => !present.has(id)));
+    const added = [...ok.keys()];
+    const dropped = members.filter((m) => !want.has(m.user_id) && m.user_id !== Number(organizerId));
+    const name = cleanLine(title, MAX_TITLE) || conv.title;
+    if (!added.length && !dropped.length && name === conv.title) return;
+    const me = await this.myName(a);
+    const notes: string[] = [];
+    if (name !== conv.title) notes.push(`${me} renamed the meeting to "${name}"`);
+    if (added.length) notes.push(`${me} invited ${listNames(added.map((id) => ok.get(id)!))}`);
+    if (dropped.length) notes.push(`${me} took ${listNames(dropped.map((m) => m.name))} off the meeting`);
+    const ids = await this.db.tx(async (t) => {
+      if (name !== conv.title) await this.db.run('UPDATE chat_conversations SET title = :title WHERE id = :id', { title: name, id: convId }, t);
+      for (const u of added) {
+        await this.db.run(
+          `INSERT INTO chat_members (conversation_id, company_id, user_id, role, added_by, last_read_message_id)
+           VALUES (:id, :c, :u, 'MEMBER', :me, :last)
+           ON DUPLICATE KEY UPDATE left_at = NULL, role = 'MEMBER', added_by = :me, joined_at = NOW(), last_read_message_id = :last`,
+          { id: convId, c: a.company_id, u, me: a.user_id, last: Number(conv.last_message_id || 0) },
+          t,
+        );
+      }
+      for (const m of dropped) {
+        await this.db.run('UPDATE chat_members SET left_at = NOW(), pinned = 0 WHERE conversation_id = :id AND user_id = :u', { id: convId, u: m.user_id }, t);
+      }
+      const out: number[] = [];
+      for (const n of notes) out.push(await this.systemMessage(a, convId, n, t));
+      return out;
+    });
+    if (added.length) await this.live.publish(a.company_id, added, { t: 'conv.new', conversation_id: convId });
+    if (dropped.length) await this.live.publish(a.company_id, dropped.map((m) => m.user_id), { t: 'conv.removed', conversation_id: convId });
+    for (const id of ids) await this.announce(a, convId, id);
+  }
+
+  /** A line in a meeting's chat, e.g. "Ravi cancelled the meeting". */
+  async meetingNote(a: Actor, convId: number, text: string) {
+    const id = await this.systemMessage(a, convId, text);
+    await this.announce(a, convId, id);
   }
 
   /** "Ravi added Priya" — a line in the chat, not from anyone. */

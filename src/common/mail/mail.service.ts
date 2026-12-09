@@ -8,6 +8,11 @@ interface SendMailInput {
   subject: string;
   text: string;
   html?: string;
+  /** Hidden recipients (e.g. a reminder to many people). */
+  bcc?: string;
+  replyTo?: string;
+  /** A calendar invite (.ics text) that mail apps add to the calendar. */
+  icalEvent?: { method: 'REQUEST' | 'CANCEL'; content: string };
 }
 
 @Injectable()
@@ -40,6 +45,11 @@ export class MailService {
     return this.transporter;
   }
 
+  /** SMTP is set up (SMTP_HOST, SMTP_USER, SMTP_PASS), so emails can go out. */
+  get configured(): boolean {
+    return !!this.getTransporter();
+  }
+
   async sendMail(input: SendMailInput): Promise<boolean> {
     const log = this.appLogger.forContext('MailService', 'sendMail', { to: input.to });
     const transporter = this.getTransporter();
@@ -58,6 +68,9 @@ export class MailService {
         subject: input.subject,
         text: input.text,
         html: input.html,
+        ...(input.bcc ? { bcc: input.bcc } : {}),
+        ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+        ...(input.icalEvent ? { icalEvent: { method: input.icalEvent.method.toLowerCase(), filename: 'invite.ics', content: input.icalEvent.content } } : {}),
       });
       log.info('Email sent successfully');
       return true;

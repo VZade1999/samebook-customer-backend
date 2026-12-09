@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { createHmac } from 'crypto';
+import { createHmac, timingSafeEqual } from 'crypto';
 import * as jwt from 'jsonwebtoken';
 import { AppLogger } from '../common/logger/logger.service';
 
@@ -76,16 +76,62 @@ export class RealtimeService {
     return null;
   }
 
-  /** Where and how the browser connects; null when live updates are off. */
-  connectInfo(companyId: number, userId: number): { url: string; token: string; expires_in: number } | null {
+  /**
+   * Where and how the browser connects; null when live updates are off.
+   * A guest (someone outside the company in a meeting) gets a token marked
+   * g: the relay shows them nobody's presence and lets them only set up calls.
+   */
+  connectInfo(companyId: number, userId: number, guest = false): { url: string; token: string; expires_in: number } | null {
     if (!this.enabled) return null;
-    const token = jwt.sign({ c: Number(companyId), u: Number(userId) }, this.secret!, {
+    const token = jwt.sign({ c: Number(companyId), u: Number(userId), ...(guest ? { g: 1 } : {}) }, this.secret!, {
       algorithm: 'HS256',
       expiresIn: TOKEN_TTL_S,
       audience: 'samebook-realtime',
     });
     const url = `${this.base!.replace(/^http/, 'ws')}/connect`;
     return { url, token, expires_in: TOKEN_TTL_S };
+  }
+
+  /**
+   * Asks the relay to call us back at `at` (ms) for this company's meeting
+   * reminders (a Durable Object alarm). `url` is where to call. Never throws.
+   */
+  async schedule(companyId: number, at: number | null, url: string): Promise<boolean> {
+    if (!this.enabled) return false;
+    const body = JSON.stringify({ company_id: Number(companyId), at, url });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = createHmac('sha256', this.secret!).update(`${ts}.${body}`).digest('hex');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), PUBLISH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${this.base}/schedule`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-sb-ts': ts, 'x-sb-sig': sig },
+        body,
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error(`relay answered ${res.status}`);
+      return true;
+    } catch (err: any) {
+      if (Date.now() - this.lastFailureLog > 60_000) {
+        this.lastFailureLog = Date.now();
+        this.appLogger
+          .forContext('RealtimeService', 'schedule', { companyId })
+          .warn(`Meeting reminders not scheduled (${err?.name === 'AbortError' ? 'timeout' : err?.message || err}) — is the relay updated? (wrangler deploy)`);
+      }
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** A reminder call from the relay: signed "<ts>.due.<company>" with the shared secret, within 5 minutes. */
+  fromRelay(ts: unknown, sig: unknown, companyId: number): boolean {
+    if (!this.enabled || typeof sig !== 'string' || !/^[0-9a-f]{64}$/i.test(sig)) return false;
+    const t = Number(ts);
+    if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > 300) return false;
+    const want = createHmac('sha256', this.secret!).update(`${t}.due.${Number(companyId)}`).digest('hex');
+    return timingSafeEqual(Buffer.from(want, 'hex'), Buffer.from(sig.toLowerCase(), 'hex'));
   }
 
   /**

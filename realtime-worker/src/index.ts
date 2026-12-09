@@ -12,7 +12,17 @@
 //   POST /publish          From the backend only, signed with HMAC-SHA256 of
 //                          "<x-sb-ts>.<body>" using REALTIME_SECRET.
 //                          Body: { company_id, user_ids: number[], event }.
+//   POST /schedule         From the backend only (signed the same way):
+//                          { company_id, at: ms | null, url } — wake the backend
+//                          at `at` for meeting reminders (step 4). The company's
+//                          Durable Object keeps one alarm; when it rings it POSTs
+//                          { company_id } to `url`, signed "<ts>.due.<company>",
+//                          and sets the next alarm from the answer's next_at.
 //   GET  /health
+//
+// Meeting guests (people outside the company) get a token with g: 1. Their
+// sockets see nobody's presence, aren't shown in it, and may only send call
+// set-up signals.
 //
 // One Durable Object per company ("c<id>") holds that company's sockets, so
 // companies never see each other. Sockets use the hibernation API: an open
@@ -36,6 +46,8 @@ type Status = 'online' | 'away';
 interface SocketInfo {
   u: number;
   s: Status;
+  /** A meeting guest (outside the company). */
+  g?: 1;
 }
 
 const enc = new TextEncoder();
@@ -63,11 +75,16 @@ function hexToBytes(hex: string): Uint8Array | null {
 }
 
 async function hmacKey(secret: string) {
-  return crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  return crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+async function hmacHex(secret: string, text: string): Promise<string> {
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await hmacKey(secret), enc.encode(text)));
+  return [...sig].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /** The backend's connect token: HS256, audience samebook-realtime, not expired. */
-async function verifyToken(token: string | null, secret: string): Promise<{ c: number; u: number } | null> {
+async function verifyToken(token: string | null, secret: string): Promise<{ c: number; u: number; g: boolean } | null> {
   if (!token || !secret) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -82,7 +99,7 @@ async function verifyToken(token: string | null, secret: string): Promise<{ c: n
     if (p.aud !== 'samebook-realtime') return null;
     const c = Number(p.c);
     const u = Number(p.u);
-    return Number.isInteger(c) && c > 0 && Number.isInteger(u) && u > 0 ? { c, u } : null;
+    return Number.isInteger(c) && c > 0 && Number.isInteger(u) && u > 0 ? { c, u, g: p.g === 1 } : null;
   } catch {
     return null;
   }
@@ -113,6 +130,8 @@ export default {
       if (!who) return new Response('Unauthorized', { status: 401 });
       const headers = new Headers(req.headers);
       headers.set('x-sb-user', String(who.u));
+      if (who.g) headers.set('x-sb-guest', '1');
+      else headers.delete('x-sb-guest');
       const hub = env.HUB.get(env.HUB.idFromName(`c${who.c}`));
       return hub.fetch(new Request('https://hub/connect', { method: 'GET', headers }));
     }
@@ -135,6 +154,32 @@ export default {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ user_ids: ids(p.user_ids), event: p.event }),
+        }),
+      );
+    }
+
+    if (url.pathname === '/schedule' && req.method === 'POST') {
+      const body = await req.text();
+      if (body.length > 4096) return json({ error: 'too large' }, 413);
+      if (!(await verifyPublish(req, body, env.REALTIME_SECRET))) return json({ error: 'unauthorized' }, 401);
+      let p: any;
+      try {
+        p = JSON.parse(body);
+      } catch {
+        return json({ error: 'bad json' }, 400);
+      }
+      const company = Number(p?.company_id);
+      const at = p?.at === null ? null : Number(p?.at);
+      const target = String(p?.url || '');
+      if (!Number.isInteger(company) || company <= 0 || (at !== null && !Number.isFinite(at)) || !/^https?:\/\/[^\s]+$/.test(target)) {
+        return json({ error: 'bad request' }, 400);
+      }
+      const hub = env.HUB.get(env.HUB.idFromName(`c${company}`));
+      return hub.fetch(
+        new Request('https://hub/schedule', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ company_id: company, at, url: target }),
         }),
       );
     }
@@ -171,7 +216,7 @@ export class CompanyHub extends DurableObject<Env> {
     const out: Record<string, Status> = {};
     for (const ws of this.open()) {
       const i = this.info(ws);
-      if (!i) continue;
+      if (!i || i.g) continue;
       if (i.s === 'online' || !out[i.u]) out[i.u] = i.s;
     }
     return out;
@@ -205,10 +250,11 @@ export class CompanyHub extends DurableObject<Env> {
     return sent;
   }
 
+  /** To everyone of the company (never to meeting guests). */
   private broadcast(event: unknown, skip?: WebSocket) {
     const text = JSON.stringify(event);
     for (const ws of this.open()) {
-      if (ws === skip) continue;
+      if (ws === skip || this.info(ws)?.g) continue;
       try {
         ws.send(text);
       } catch {
@@ -223,14 +269,28 @@ export class CompanyHub extends DurableObject<Env> {
     if (url.pathname === '/connect') {
       const u = Number(req.headers.get('x-sb-user'));
       if (!Number.isInteger(u) || u <= 0) return new Response('Unauthorized', { status: 401 });
+      const guest = req.headers.get('x-sb-guest') === '1';
       const before = this.statusOf(u);
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server, [`u${u}`]);
-      server.serializeAttachment({ u, s: 'online' } satisfies SocketInfo);
-      server.send(JSON.stringify({ t: 'hello', user_id: u, presence: this.presence() }));
-      if (before !== 'online') this.broadcast({ t: 'presence.update', user_id: u, status: 'online' }, server);
+      server.serializeAttachment({ u, s: 'online', ...(guest ? { g: 1 as const } : {}) } satisfies SocketInfo);
+      server.send(JSON.stringify({ t: 'hello', user_id: u, presence: guest ? {} : this.presence() }));
+      if (!guest && before !== 'online') this.broadcast({ t: 'presence.update', user_id: u, status: 'online' }, server);
       return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (url.pathname === '/schedule') {
+      const p = (await req.json()) as { company_id: number; at: number | null; url: string };
+      await this.ctx.storage.put('reminders', { company_id: p.company_id, url: p.url, tries: 0 });
+      if (p.at === null) {
+        await this.ctx.storage.deleteAlarm();
+        return json({ scheduled: null });
+      }
+      // The backend always sends the company's true next reminder time: take it.
+      const at = Math.max(Date.now() + 1000, p.at);
+      await this.ctx.storage.setAlarm(at);
+      return json({ scheduled: at });
     }
 
     if (url.pathname === '/publish') {
@@ -263,6 +323,8 @@ export class CompanyHub extends DurableObject<Env> {
     }
     const me = this.info(ws);
     if (!me) return;
+    // Meeting guests only set up their call.
+    if (me.g && m?.t !== 'signal') return;
 
     switch (m?.t) {
       case 'typing': {
@@ -311,10 +373,38 @@ export class CompanyHub extends DurableObject<Env> {
     this.gone(ws);
   }
 
+  /**
+   * Meeting reminders: call the backend, which sends whatever is due and
+   * answers when to come back. If it can't be reached, try again in 5 minutes
+   * (three times), then wait for the next schedule.
+   */
+  async alarm() {
+    const r = (await this.ctx.storage.get('reminders')) as { company_id: number; url: string; tries: number } | undefined;
+    if (!r?.url) return;
+    const ts = Math.floor(Date.now() / 1000);
+    try {
+      const res = await fetch(r.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-sb-ts': String(ts), 'x-sb-sig': await hmacHex(this.env.REALTIME_SECRET, `${ts}.due.${r.company_id}`) },
+        body: JSON.stringify({ company_id: r.company_id }),
+      });
+      if (!res.ok) throw new Error(`backend answered ${res.status}`);
+      const out = (await res.json().catch(() => null)) as { data?: { next_at?: number | null } } | null;
+      await this.ctx.storage.put('reminders', { ...r, tries: 0 });
+      const next = Number(out?.data?.next_at);
+      if (Number.isFinite(next) && next > 0) await this.ctx.storage.setAlarm(Math.max(Date.now() + 5000, next));
+    } catch {
+      if (r.tries < 3) {
+        await this.ctx.storage.put('reminders', { ...r, tries: r.tries + 1 });
+        await this.ctx.storage.setAlarm(Date.now() + 5 * 60_000);
+      }
+    }
+  }
+
   /** When someone's last tab goes, tell the company they're offline. */
   private gone(ws: WebSocket) {
     const me = this.info(ws);
-    if (!me) return;
+    if (!me || me.g) return;
     if (this.statusOf(me.u, ws) === 'offline') this.broadcast({ t: 'presence.update', user_id: me.u, status: 'offline' }, ws);
   }
 }

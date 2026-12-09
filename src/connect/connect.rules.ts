@@ -274,6 +274,9 @@ export interface CallMember {
   t: string;
   /** When they joined. */
   at: string;
+  /** Someone outside the company (a meeting guest), with the name they typed. */
+  g?: 1;
+  n?: string;
 }
 
 const CALL_STATUSES: CallStatus[] = ['ringing', 'ongoing', 'ended', 'missed', 'declined', 'cancelled', 'failed'];
@@ -286,7 +289,7 @@ export const callOf = (meta: Record<string, any> | null | undefined): CallInfo |
   if (out.mode === 'sfu') {
     const members: CallMember[] = (Array.isArray(c.members) ? c.members : [])
       .filter((m: any) => m && posInt(m.u) && isDevice(m.d) && isSession(m.s) && typeof m.t === 'string')
-      .map((m: any) => ({ u: Number(m.u), d: m.d, s: m.s, t: m.t, at: String(m.at || '') }));
+      .map((m: any) => ({ u: Number(m.u), d: m.d, s: m.s, t: m.t, at: String(m.at || ''), ...(m.g ? { g: 1 as const, n: cleanLine(m.n, 80) || 'Guest' } : {}) }));
     out.members = members;
     out.joined = (Array.isArray(c.joined) ? c.joined : []).filter((u: unknown) => posInt(u)).map(Number);
     out.peak = Math.max(Number(c.peak) || 0, members.length);

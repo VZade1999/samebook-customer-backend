@@ -22,13 +22,16 @@ import {
   nextCall,
 } from './connect.rules';
 import { RealtimeService } from './realtime.service';
-import { SfuClient, SfuError, passKey, readPass, signPass, ticketFor, ticketOk } from './sfu';
+import { GUEST_ID_BASE } from './meetings.rules';
+import { CallPass, SfuClient, SfuError, passKey, readPass, signPass, ticketFor, ticketOk } from './sfu';
 
 /** A group-call member who joined longer ago than this should have sound flowing; if not, their page is gone. */
 const PROBE_AFTER_MS = 45_000;
 const SDP_MAX = 60_000;
 const MID = /^[A-Za-z0-9_-]{1,40}$/;
 const TRACK = /^[a-z0-9-]{1,40}$/;
+/** Guests in a call (they hear its changes through the relay too). */
+const guestsIn = (c: CallInfo | null | undefined): number[] => (c?.members || []).filter((m) => m.g).map((m) => m.u);
 const sdpOf = (v: unknown) => (typeof v === 'string' && v.length > 10 && v.length <= SDP_MAX ? v : null);
 
 /** Free and unlimited; enough on most networks. */
@@ -276,13 +279,56 @@ export class ChatCallsService {
   }
 
   private async enter(a: Actor, convId: number, callId: number | null, body: any) {
-    const sfu = this.needSfu();
     if (!isDevice(body?.device)) throw bad('Refresh the page and try again');
-    const device: string = body.device;
     const acc = await this.chat.memberAccess(a, convId);
     if (acc.conv.kind !== 'GROUP') throw bad('Group calls are for groups — use the call button in a 1-to-1 chat');
-    const me = Number(a.user_id);
+    return this.enterCall({
+      actor: a,
+      convId,
+      callId,
+      device: body.device,
+      me: Number(a.user_id),
+      kind: body?.kind === 'video' ? 'video' : 'voice',
+      everyone: acc.members.map((m) => m.user_id),
+      title: acc.conv.title || null,
+      guestName: null,
+    });
+  }
 
+  /**
+   * Someone outside the company, admitted from a meeting's lobby, into the
+   * meeting's call. A guest never starts a call: when nobody is in it, the
+   * answer is "ended". `actor` = the organiser (for the message's shape).
+   */
+  async enterAsGuest(actor: Actor, convId: number, callId: number, guest: { u: number; name: string }, device: unknown) {
+    if (!isDevice(device)) throw bad('Refresh the page and try again');
+    const rows = await this.db.sel('SELECT user_id FROM chat_members WHERE conversation_id = :id AND left_at IS NULL', { id: convId });
+    return this.enterCall({
+      actor,
+      convId,
+      callId,
+      device,
+      me: guest.u,
+      kind: 'video',
+      everyone: rows.map((r) => Number(r.user_id)),
+      title: null,
+      guestName: guest.name,
+    });
+  }
+
+  private async enterCall(o: {
+    actor: Actor;
+    convId: number;
+    callId: number | null;
+    device: string;
+    me: number;
+    kind: 'voice' | 'video';
+    everyone: number[];
+    title: string | null;
+    guestName: string | null;
+  }) {
+    const sfu = this.needSfu();
+    const { actor: a, convId, callId, device, me } = o;
     const target = await this.db.one(
       callId
         ? `SELECT id, meta FROM chat_messages WHERE id = :k AND conversation_id = :id AND kind = 'CALL' AND deleted_at IS NULL`
@@ -319,7 +365,7 @@ export class ChatCallsService {
       const meta = parseMeta(row?.meta);
       const saved = row ? callOf(meta) : null;
       const now = Date.now();
-      const mine: CallMember = { u: me, d: device, s: session, t: '', at: new Date(now).toISOString() };
+      const mine: CallMember = { u: me, d: device, s: session, t: '', at: new Date(now).toISOString(), ...(o.guestName ? { g: 1 as const, n: o.guestName } : {}) };
       const save = async (id: number, c: CallInfo) =>
         this.db.run('UPDATE chat_messages SET meta = :meta WHERE id = :id', { meta: JSON.stringify({ ...meta, call: c }), id }, t);
 
@@ -332,7 +378,7 @@ export class ChatCallsService {
           const joined = joinCall(pruned, mine, now);
           if (typeof joined === 'string') throw new ConnectError(409, joined);
           await save(id, joined.call);
-          await this.markSeen(convId, me, id, t);
+          if (!o.guestName) await this.markSeen(convId, me, id, t);
           return { id, created: false, ended: false, changed: true, replaced: joined.replaced };
         }
         await save(id, pruned);
@@ -342,6 +388,7 @@ export class ChatCallsService {
       } else if (callId) {
         return { id: callId, created: false, ended: true, changed: false, replaced: null };
       }
+      if (o.guestName) return { id: Number(row?.id || 0), created: false, ended: true, changed: false, replaced: null };
 
       const id = await this.db.insert(
         `INSERT INTO chat_messages (company_id, conversation_id, sender_id, kind, body, meta) VALUES (:c, :id, :me, 'CALL', NULL, '{}')`,
@@ -349,29 +396,30 @@ export class ChatCallsService {
         t,
       );
       mine.t = ticketFor(sfu.key, id, session);
-      const kind = body?.kind === 'video' ? 'video' : 'voice';
-      await this.db.run('UPDATE chat_messages SET meta = :meta WHERE id = :id', { meta: JSON.stringify({ call: newGroupCall(kind, mine, now) }), id }, t);
+      await this.db.run('UPDATE chat_messages SET meta = :meta WHERE id = :id', { meta: JSON.stringify({ call: newGroupCall(o.kind, mine, now) }), id }, t);
       await this.db.run('UPDATE chat_conversations SET last_message_id = :m, last_message_at = NOW() WHERE id = :id', { m: id, id: convId }, t);
       await this.markSeen(convId, me, id, t);
       return { id, created: true, ended: false, changed: true, replaced: null };
     });
 
-    const [message] = await this.chat.messagesByIds(a, convId, [out.id]);
-    const everyone = acc.members.map((m) => m.user_id);
+    const [message] = out.id ? await this.chat.messagesByIds(a, convId, [out.id]) : [null];
+    const everyone = o.everyone;
     if (closed.old) {
       const [old] = await this.chat.messagesByIds(a, convId, [closed.old]);
       if (old) await this.live.publish(a.company_id, everyone, { t: 'msg.edit', conversation_id: convId, message: old });
     }
+    // Guests in the call hear about changes too (their call screen follows the roster).
+    const listeners = [...everyone, ...guestsIn(message?.call)];
     if (out.created) {
       // The others' open tabs ring when this arrives.
       await this.live.publish(a.company_id, everyone, {
         t: 'msg.new',
         conversation_id: convId,
-        conversation: { kind: 'GROUP', title: acc.conv.title || null },
+        conversation: { kind: 'GROUP', title: o.title },
         message,
       });
     } else if (out.changed) {
-      await this.live.publish(a.company_id, everyone, { t: 'msg.edit', conversation_id: convId, message });
+      await this.live.publish(a.company_id, listeners, { t: 'msg.edit', conversation_id: convId, message });
     }
     if (out.ended) return { ended: true, message };
     // Joined again from another tab: the old one stops receiving at once.
@@ -381,8 +429,6 @@ export class ChatCallsService {
 
   /** Leaving a group call (this tab, or every tab of mine when no device is given). */
   async leaveGroup(a: Actor, messageId: number, body: any) {
-    const device = isDevice(body?.device) ? body.device : null;
-    const how = body?.reason === 'lost' ? 'lost' : 'hangup';
     const row = await this.db.one(`SELECT conversation_id FROM chat_messages WHERE id = :id AND company_id = :c AND kind = 'CALL' AND deleted_at IS NULL`, {
       id: messageId,
       c: a.company_id,
@@ -390,14 +436,24 @@ export class ChatCallsService {
     if (!row) throw notFound('Call');
     const convId = Number(row.conversation_id);
     const acc = await this.chat.memberAccess(a, convId);
-    const me = Number(a.user_id);
+    const device = isDevice(body?.device) ? body.device : null;
+    return this.leaveAs(a, convId, messageId, Number(a.user_id), device, acc.members.map((m) => m.user_id), body?.reason === 'lost' ? 'lost' : 'hangup');
+  }
+
+  /** A guest leaving (their page closed, or they pressed Leave). */
+  async leaveAsGuest(actor: Actor, convId: number, callId: number, guestU: number, device: unknown) {
+    const rows = await this.db.sel('SELECT user_id FROM chat_members WHERE conversation_id = :id AND left_at IS NULL', { id: convId });
+    return this.leaveAs(actor, convId, callId, guestU, isDevice(device) ? device : null, rows.map((r) => Number(r.user_id)), 'hangup');
+  }
+
+  private async leaveAs(a: Actor, convId: number, messageId: number, who: number, device: string | null, everyone: number[], how: 'hangup' | 'lost') {
     let gone: CallMember[] = [];
     const changed = await this.db.tx(async (t) => {
       const locked = await this.db.one('SELECT meta FROM chat_messages WHERE id = :id FOR UPDATE', { id: messageId }, t);
       const meta = parseMeta(locked?.meta);
       const c = callOf(meta);
       if (!c || c.mode !== 'sfu') throw notFound('Group call');
-      const mine = (m: CallMember) => m.u === me && (!device || m.d === device);
+      const mine = (m: CallMember) => m.u === who && (!device || m.d === device);
       gone = (c.members || []).filter(mine);
       // Only the last person's "lost" counts as lost; anyone else leaving is just leaving.
       const next = leaveCall(c, mine, Date.now(), how === 'lost' && (c.members || []).every(mine) ? 'lost' : 'hangup');
@@ -406,7 +462,7 @@ export class ChatCallsService {
       return true;
     });
     const [message] = await this.chat.messagesByIds(a, convId, [messageId]);
-    if (changed) await this.live.publish(a.company_id, acc.members.map((m) => m.user_id), { t: 'msg.edit', conversation_id: convId, message });
+    if (changed) await this.live.publish(a.company_id, [...everyone, ...guestsIn(message?.call)], { t: 'msg.edit', conversation_id: convId, message });
     // Gone means gone: a page that "left" can't keep listening.
     const sfu = this.sfu;
     if (sfu) for (const m of gone) await this.cutOff(sfu.client, m.s);
@@ -415,18 +471,24 @@ export class ChatCallsService {
 
   /** A fresh call pass (they last 30 minutes) — only while this tab is still in the call. */
   async renewPass(a: Actor, messageId: number, body: any) {
-    const sfu = this.needSfu();
-    const row = await this.db.one(`SELECT conversation_id, meta FROM chat_messages WHERE id = :id AND company_id = :c AND kind = 'CALL' AND deleted_at IS NULL`, {
+    const row = await this.db.one(`SELECT conversation_id FROM chat_messages WHERE id = :id AND company_id = :c AND kind = 'CALL' AND deleted_at IS NULL`, {
       id: messageId,
       c: a.company_id,
     });
     if (!row) throw notFound('Call');
     await this.chat.memberAccess(a, Number(row.conversation_id));
-    const c = callOf(parseMeta(row.meta));
-    const mine = c && c.mode === 'sfu' && isLiveCall(c) ? (c.members || []).find((m) => m.u === Number(a.user_id) && m.d === body?.device) : null;
-    if (!mine) throw new ConnectError(410, "You're no longer in this call");
-    return signPass(sfu.key, { c: a.company_id, k: messageId, u: Number(a.user_id), s: mine.s });
+    return this.passFor(a.company_id, messageId, Number(a.user_id), body?.device);
   }
+
+  /** The same for a guest (their secret was checked by the caller). */
+  passFor = async (companyId: number, messageId: number, who: number, device: unknown) => {
+    const sfu = this.needSfu();
+    const row = await this.db.one(`SELECT meta FROM chat_messages WHERE id = :id AND company_id = :c AND kind = 'CALL' AND deleted_at IS NULL`, { id: messageId, c: companyId });
+    const c = row ? callOf(parseMeta(row.meta)) : null;
+    const mine = c && c.mode === 'sfu' && isLiveCall(c) ? (c.members || []).find((m) => m.u === who && m.d === device) : null;
+    if (!mine) throw new ConnectError(410, "You're no longer in this call");
+    return signPass(sfu.key, { c: companyId, k: messageId, u: who, s: mine.s });
+  };
 
   /**
    * The browser's requests for the meeting server, passed on. No database:
@@ -440,6 +502,18 @@ export class ChatCallsService {
       // 419, not 401: a 401 would make the page refresh its sign-in.
       throw new ConnectError(419, 'Your call pass has run out — reconnecting');
     }
+    return this.mediaStep(sfu, pass, op, body);
+  }
+
+  /** The same for a guest: their call pass is all they have (and all they need). */
+  async mediaAsGuest(op: string, body: any) {
+    const sfu = this.needSfu();
+    const pass = readPass(sfu.key, body?.pass);
+    if (!pass || pass.u < GUEST_ID_BASE || !isSession(pass.s)) throw new ConnectError(419, 'Your call pass has run out — reconnecting');
+    return this.mediaStep(sfu, pass, op, body);
+  }
+
+  private async mediaStep(sfu: { client: SfuClient; key: Buffer }, pass: CallPass, op: string, body: any) {
     try {
       switch (op) {
         case 'push': {
@@ -487,6 +561,13 @@ export class ChatCallsService {
     } catch (err) {
       return this.sfuFailed(err);
     }
+  }
+
+  /** The live group call in a chat right now (its message id), or null. */
+  async liveCallIn(convId: number): Promise<{ id: number; call: CallInfo } | null> {
+    const row = await this.db.one(`SELECT id, meta FROM chat_messages WHERE conversation_id = :id AND kind = 'CALL' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1`, { id: convId });
+    const c = row ? callOf(parseMeta(row.meta)) : null;
+    return c && c.mode === 'sfu' && isLiveCall(c) ? { id: Number(row.id), call: callNow(c) } : null;
   }
 
   /** Sessions (of these people) that have stopped: nothing live on the meeting server any more. */

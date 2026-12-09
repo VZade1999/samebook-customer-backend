@@ -62,3 +62,20 @@ Then run the backend with `REALTIME_URL=http://127.0.0.1:8787` and the same `REA
 ## Changing it later
 
 Edit `src/index.ts`, then run `npx wrangler deploy` again. Type check: `npx tsc --noEmit`.
+
+## Update of 9 Dec 2026: meetings (deploy once)
+
+This update adds two things for scheduled meetings:
+
+- **Guests:** people outside the company who join a meeting from its link get a limited connection. They see nobody's online status, nobody sees theirs, and they can only set up their call.
+- **Reminders:** each company's Durable Object keeps one alarm. When it rings, the Worker calls the backend (`POST /public/meetings/due`, signed with `REALTIME_SECRET`). The backend sends the reminders that are due and says when to ring next.
+
+Nothing to set up in Cloudflare: the secret is the same, and no new settings are needed.
+
+```
+cd customer-backend.service/realtime-worker
+npm install
+npx wrangler deploy
+```
+
+On Vercel (backend), set `PUBLIC_API_URL` to the backend's own public address (`https://samebook-customer-backend-dev.vercel.app`) so the Worker knows where to call. Without it, the backend uses Vercel's `VERCEL_PROJECT_PRODUCTION_URL`.

@@ -25,6 +25,7 @@ import { ChatCallsService } from './chat-calls.service';
 import { ChatFilesService } from './chat-files.service';
 import { ChatRecordsService } from './chat-records.service';
 import { ChatService } from './chat.service';
+import { MeetingsService } from './meetings.service';
 import { ConnectError } from './connect-db';
 import { Actor, CONNECT_MODULE } from './connect.rules';
 
@@ -50,6 +51,7 @@ export class ConnectController {
     private readonly files: ChatFilesService,
     private readonly recordCards: ChatRecordsService,
     private readonly calls: ChatCallsService,
+    private readonly meetings: MeetingsService,
     private readonly appLogger: AppLogger,
   ) {}
 
@@ -159,6 +161,61 @@ export class ConnectController {
   @Throttle({ default: { limit: 1500, ttl: 60_000 } })
   media(@Req() req: Request, @Res() res: Response, @Param('op') op: string, @Body() body: any) {
     return this.send(res, 'media', () => this.calls.media(this.actor(req), op, body || {}));
+  }
+
+  // ── meetings (step 4) ──────────────────────────────────────────────────
+
+  /** My meetings in a date range (?from=…&to=…), each repeat as its own entry. */
+  @Get('/meetings')
+  listMeetings(@Req() req: Request, @Res() res: Response, @Query() q: any) {
+    return this.send(res, 'listMeetings', () => this.meetings.list(this.actor(req), q));
+  }
+
+  @Post('/meetings')
+  createMeeting(@Req() req: Request, @Res() res: Response, @Body() body: any) {
+    return this.send(res, 'createMeeting', () => this.meetings.create(this.actor(req), body, req.headers.origin), 'Meeting scheduled');
+  }
+
+  @Get('/meetings/:id')
+  meeting(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number) {
+    return this.send(res, 'meeting', () => this.meetings.detail(this.actor(req), id));
+  }
+
+  @Patch('/meetings/:id')
+  updateMeeting(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'updateMeeting', () => this.meetings.update(this.actor(req), id, body, req.headers.origin), 'Meeting updated');
+  }
+
+  @Post('/meetings/:id/cancel')
+  cancelMeeting(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number) {
+    return this.send(res, 'cancelMeeting', () => this.meetings.cancel(this.actor(req), id), 'Meeting cancelled');
+  }
+
+  @Post('/meetings/:id/respond')
+  respondMeeting(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'respondMeeting', () => this.meetings.respond(this.actor(req), id, body));
+  }
+
+  @Put('/meetings/:id/notes')
+  meetingNotes(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'meetingNotes', () => this.meetings.saveNotes(this.actor(req), id, body), 'Saved');
+  }
+
+  @Post('/meetings/:id/guest-link')
+  meetingGuestLink(@Req() req: Request, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.send(res, 'meetingGuestLink', () => this.meetings.setGuestLink(this.actor(req), id, body));
+  }
+
+  /** Let a waiting guest in, or not ({ admit: true | false }). */
+  @Post('/meetings/:id/guests/:guestId')
+  decideGuest(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('guestId', ParseIntPipe) guestId: number,
+    @Body() body: any,
+  ) {
+    return this.send(res, 'decideGuest', () => this.meetings.decide(this.actor(req), id, guestId, body));
   }
 
   // ── business records ───────────────────────────────────────────────────
