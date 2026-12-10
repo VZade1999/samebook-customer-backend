@@ -39,8 +39,16 @@ import {
   refsOf,
 } from './connect.rules';
 
-const staff = (user_id: number): Actor => ({ company_id: 1, user_id, permissions: ['connect.use'] });
-const admin = (user_id: number): Actor => ({ company_id: 1, user_id, permissions: ['connect.use', 'connect.manage'] });
+const staff = (user_id: number): Actor => ({
+  company_id: 1,
+  user_id,
+  permissions: ['connect.use'],
+});
+const admin = (user_id: number): Actor => ({
+  company_id: 1,
+  user_id,
+  permissions: ['connect.use', 'connect.manage'],
+});
 
 describe('connect rules', () => {
   it('everyone signed in to the company may chat, whatever their role', () => {
@@ -68,8 +76,19 @@ describe('connect rules', () => {
   });
 
   it('reactions must be emoji', () => {
-    for (const ok of ['👍', '❤️', '😂', '🙏🏽', '🇮🇳', '👨‍👩‍👧']) expect(isEmoji(ok)).toBe(true);
-    for (const bad of ['ok', 'lol 😂', ' 👍', '1', '<b>', '', null, 'x'.repeat(20)]) expect(isEmoji(bad)).toBe(false);
+    for (const ok of ['👍', '❤️', '😂', '🙏🏽', '🇮🇳', '👨‍👩‍👧'])
+      expect(isEmoji(ok)).toBe(true);
+    for (const bad of [
+      'ok',
+      'lol 😂',
+      ' 👍',
+      '1',
+      '<b>',
+      '',
+      null,
+      'x'.repeat(20),
+    ])
+      expect(isEmoji(bad)).toBe(false);
   });
 
   it('mentions only people in the chat, never yourself', () => {
@@ -81,11 +100,18 @@ describe('connect rules', () => {
     expect(canEdit(mine, staff(5))).toBe(true);
     expect(canEdit(mine, staff(6))).toBe(false);
     expect(canEdit(mine, admin(6))).toBe(false); // Admins delete, they never edit other people's words
-    expect(canEdit({ ...mine, deleted_at: '2026-12-08' }, staff(5))).toBe(false);
+    expect(canEdit({ ...mine, deleted_at: '2026-12-08' }, staff(5))).toBe(
+      false,
+    );
     expect(canDelete(mine, staff(5))).toBe(true);
     expect(canDelete(mine, staff(6))).toBe(false);
     expect(canDelete(mine, admin(6))).toBe(true);
-    expect(canDelete({ sender_id: null, kind: 'SYSTEM', deleted_at: null }, admin(6))).toBe(false);
+    expect(
+      canDelete(
+        { sender_id: null, kind: 'SYSTEM', deleted_at: null },
+        admin(6),
+      ),
+    ).toBe(false);
   });
 
   it('who runs a group and who may remove whom', () => {
@@ -110,16 +136,27 @@ describe('connect rules', () => {
       { user_id: 4, role: 'ADMIN', joined_order: 4 },
     ];
     expect(nextOwner(ms, 1)?.user_id).toBe(3);
-    expect(nextOwner(ms.filter((m) => m.role !== 'ADMIN'), 1)?.user_id).toBe(2);
+    expect(
+      nextOwner(
+        ms.filter((m) => m.role !== 'ADMIN'),
+        1,
+      )?.user_id,
+    ).toBe(2);
     expect(nextOwner([ms[0]], 1)).toBeNull();
   });
 
   it('previews', () => {
-    expect(preview({ kind: 'TEXT', body: 'Hello\n  world' })).toBe('Hello world');
-    expect(preview({ kind: 'TEXT', body: 'x'.repeat(200) }, 10)).toBe('xxxxxxxxx…');
+    expect(preview({ kind: 'TEXT', body: 'Hello\n  world' })).toBe(
+      'Hello world',
+    );
+    expect(preview({ kind: 'TEXT', body: 'x'.repeat(200) }, 10)).toBe(
+      'xxxxxxxxx…',
+    );
     expect(preview({ kind: 'TEXT', body: '', files: 1 })).toBe('📎 File');
     expect(preview({ kind: 'TEXT', body: '', files: 3 })).toBe('📎 3 files');
-    expect(preview({ kind: 'TEXT', body: 'secret', deleted_at: '2026-12-08' })).toBe('Message deleted');
+    expect(
+      preview({ kind: 'TEXT', body: 'secret', deleted_at: '2026-12-08' }),
+    ).toBe('Message deleted');
   });
 
   it('initials and group colours', () => {
@@ -141,20 +178,42 @@ describe('connect rules', () => {
   });
 
   it('records on a message: known kinds, whole ids, no repeats, at most 5', () => {
-    expect(parseRefs([{ type: 'quotation', id: 12 }, 'task:5', 'quotation:12', { type: 'order', id: 1 }, 'invoice:-3', 'customer:x'])).toEqual([
+    expect(
+      parseRefs([
+        { type: 'quotation', id: 12 },
+        'task:5',
+        'quotation:12',
+        { type: 'order', id: 1 },
+        'invoice:-3',
+        'customer:x',
+      ]),
+    ).toEqual([
       { type: 'quotation', id: 12 },
       { type: 'task', id: 5 },
     ]);
-    expect(parseRefs('invoice:1,invoice:2')).toEqual([{ type: 'invoice', id: 1 }, { type: 'invoice', id: 2 }]);
-    expect(parseRefs(Array.from({ length: 9 }, (_, i) => `task:${i + 1}`))).toHaveLength(5);
+    expect(parseRefs('invoice:1,invoice:2')).toEqual([
+      { type: 'invoice', id: 1 },
+      { type: 'invoice', id: 2 },
+    ]);
+    expect(
+      parseRefs(Array.from({ length: 9 }, (_, i) => `task:${i + 1}`)),
+    ).toHaveLength(5);
     expect(parseRefs(null)).toEqual([]);
   });
 
   it('saved records are read back safely', () => {
-    expect(refsOf({ refs: [{ type: 'quotation', id: '7', label: 'QT/7' }, { type: 'hack', id: 1 }, { type: 'task', id: 0 }] })).toEqual([
-      { type: 'quotation', id: 7, label: 'QT/7' },
+    expect(
+      refsOf({
+        refs: [
+          { type: 'quotation', id: '7', label: 'QT/7' },
+          { type: 'hack', id: 1 },
+          { type: 'task', id: 0 },
+        ],
+      }),
+    ).toEqual([{ type: 'quotation', id: 7, label: 'QT/7' }]);
+    expect(refsOf({ refs: [{ type: 'task', id: 3 }] })).toEqual([
+      { type: 'task', id: 3, label: '#3' },
     ]);
-    expect(refsOf({ refs: [{ type: 'task', id: 3 }] })).toEqual([{ type: 'task', id: 3, label: '#3' }]);
     expect(refsOf(null)).toEqual([]);
     expect(refKey({ type: 'task', id: 3 })).toBe('task:3');
     expect(recordLink('quotation', 7)).toBe('/app/quotation?open=7');
@@ -162,87 +221,196 @@ describe('connect rules', () => {
   });
 
   it('records follow each page’s own permission', () => {
-    const sales: Actor = { company_id: 1, user_id: 4, permissions: ['quotations.view', 'customers.view'] };
+    const sales: Actor = {
+      company_id: 1,
+      user_id: 4,
+      permissions: ['quotations.view', 'customers.view'],
+    };
     expect(recordTypesFor(sales)).toEqual(['quotation', 'customer']);
-    expect(recordTypesFor({ company_id: 1, user_id: 4, permissions: [] })).toEqual([]);
+    expect(
+      recordTypesFor({ company_id: 1, user_id: 4, permissions: [] }),
+    ).toEqual([]);
   });
 
   it('tasks: managers see all, others only tasks they made or were given', () => {
     const t = { created_by: 1, assignee_id: 2 };
-    const staffT = (id: number): Actor => ({ company_id: 1, user_id: id, permissions: ['tasks.view'] });
+    const staffT = (id: number): Actor => ({
+      company_id: 1,
+      user_id: id,
+      permissions: ['tasks.view'],
+    });
     expect(canSeeTask(t, staffT(1))).toBe(true);
     expect(canSeeTask(t, staffT(2))).toBe(true);
     expect(canSeeTask(t, staffT(3))).toBe(false);
-    expect(canSeeTask(t, { company_id: 1, user_id: 3, permissions: ['tasks.view', 'tasks.manage'] })).toBe(true);
-    expect(canSeeTask(t, { company_id: 1, user_id: 1, permissions: [] })).toBe(false); // Tasks switched off
+    expect(
+      canSeeTask(t, {
+        company_id: 1,
+        user_id: 3,
+        permissions: ['tasks.view', 'tasks.manage'],
+      }),
+    ).toBe(true);
+    expect(canSeeTask(t, { company_id: 1, user_id: 1, permissions: [] })).toBe(
+      false,
+    ); // Tasks switched off
   });
 
   it('previews of records-only messages', () => {
-    expect(preview({ kind: 'TEXT', body: '', refs: [{ type: 'quotation', label: 'QT/0381' }] })).toBe('🔗 Quotation QT/0381');
-    expect(preview({ kind: 'TEXT', body: '', refs: [{ type: 'task', label: 'TK-1' }, { type: 'invoice', label: 'INV-2' }] })).toBe('🔗 2 records');
-    expect(preview({ kind: 'TEXT', body: 'See #QT/0381', refs: [{ type: 'quotation', label: 'QT/0381' }] })).toBe('See #QT/0381');
+    expect(
+      preview({
+        kind: 'TEXT',
+        body: '',
+        refs: [{ type: 'quotation', label: 'QT/0381' }],
+      }),
+    ).toBe('🔗 Quotation QT/0381');
+    expect(
+      preview({
+        kind: 'TEXT',
+        body: '',
+        refs: [
+          { type: 'task', label: 'TK-1' },
+          { type: 'invoice', label: 'INV-2' },
+        ],
+      }),
+    ).toBe('🔗 2 records');
+    expect(
+      preview({
+        kind: 'TEXT',
+        body: 'See #QT/0381',
+        refs: [{ type: 'quotation', label: 'QT/0381' }],
+      }),
+    ).toBe('See #QT/0381');
   });
 
   describe('calls', () => {
     const T0 = Date.parse('2026-12-08T10:00:00Z');
-    const ringing: CallInfo = { kind: 'voice', mode: 'p2p', status: 'ringing', by: 1, started_at: new Date(T0).toISOString(), devices: { caller: 'tabA12345' } };
+    const ringing: CallInfo = {
+      kind: 'voice',
+      mode: 'p2p',
+      status: 'ringing',
+      by: 1,
+      started_at: new Date(T0).toISOString(),
+      devices: { caller: 'tabA12345' },
+    };
     const at = (sec: number) => T0 + sec * 1000;
 
     it('the other person answers; it routes to the tab that answered', () => {
-      const c = nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(5)) as CallInfo;
+      const c = nextCall(
+        ringing,
+        { do: 'answer', device: 'tabB12345' },
+        2,
+        at(5),
+      ) as CallInfo;
       expect(c.status).toBe('ongoing');
       expect(c.answered_by).toBe(2);
       expect(c.devices).toEqual({ caller: 'tabA12345', callee: 'tabB12345' });
-      expect(nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 1, at(5))).toBe("You can't answer your own call");
-      expect(nextCall(c, { do: 'answer', device: 'tabC12345' }, 2, at(6))).toBe('You answered this call on another device');
+      expect(
+        nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 1, at(5)),
+      ).toBe("You can't answer your own call");
+      expect(nextCall(c, { do: 'answer', device: 'tabC12345' }, 2, at(6))).toBe(
+        'You answered this call on another device',
+      );
     });
 
     it('declined, or busy', () => {
-      expect((nextCall(ringing, { do: 'decline' }, 2, at(3)) as CallInfo).status).toBe('declined');
-      expect((nextCall(ringing, { do: 'decline', busy: true }, 2, at(3)) as CallInfo).reason).toBe('busy');
-      expect(nextCall(ringing, { do: 'decline' }, 1, at(3))).toBe('Hang up instead');
+      expect(
+        (nextCall(ringing, { do: 'decline' }, 2, at(3)) as CallInfo).status,
+      ).toBe('declined');
+      expect(
+        (nextCall(ringing, { do: 'decline', busy: true }, 2, at(3)) as CallInfo)
+          .reason,
+      ).toBe('busy');
+      expect(nextCall(ringing, { do: 'decline' }, 1, at(3))).toBe(
+        'Hang up instead',
+      );
     });
 
     it('the caller cancels, or gives up after ringing (missed)', () => {
-      expect((nextCall(ringing, { do: 'end' }, 1, at(8)) as CallInfo).status).toBe('cancelled');
-      expect((nextCall(ringing, { do: 'end', reason: 'no_answer' }, 1, at(45)) as CallInfo).status).toBe('missed');
-      expect(nextCall(ringing, { do: 'end' }, 2, at(8))).toBe('Decline the call instead');
+      expect(
+        (nextCall(ringing, { do: 'end' }, 1, at(8)) as CallInfo).status,
+      ).toBe('cancelled');
+      expect(
+        (
+          nextCall(
+            ringing,
+            { do: 'end', reason: 'no_answer' },
+            1,
+            at(45),
+          ) as CallInfo
+        ).status,
+      ).toBe('missed');
+      expect(nextCall(ringing, { do: 'end' }, 2, at(8))).toBe(
+        'Decline the call instead',
+      );
     });
 
     it('hanging up records how long they talked; ending twice changes nothing', () => {
-      const on = nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(5)) as CallInfo;
+      const on = nextCall(
+        ringing,
+        { do: 'answer', device: 'tabB12345' },
+        2,
+        at(5),
+      ) as CallInfo;
       const done = nextCall(on, { do: 'end' }, 2, at(5 + 252)) as CallInfo;
       expect(done.status).toBe('ended');
       expect(done.duration).toBe(252);
       expect(durationText(done.duration)).toBe('4:12');
       expect(nextCall(done, { do: 'end' }, 1, at(400))).toEqual(done);
-      expect(nextCall(on, { do: 'end' }, 3, at(9))).toBe("You're not in this call");
-      expect((nextCall(on, { do: 'end', reason: 'failed' }, 1, at(20)) as CallInfo).status).toBe('failed');
+      expect(nextCall(on, { do: 'end' }, 3, at(9))).toBe(
+        "You're not in this call",
+      );
+      expect(
+        (nextCall(on, { do: 'end', reason: 'failed' }, 1, at(20)) as CallInfo)
+          .status,
+      ).toBe('failed');
     });
 
     it('stale calls: ringing with nobody there is missed; a forgotten call is over', () => {
       expect(callNow(ringing, at(60)).status).toBe('ringing');
       expect(callNow(ringing, at(80)).status).toBe('missed');
       expect(isLiveCall(ringing, at(80))).toBe(false);
-      const on = nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(5)) as CallInfo;
+      const on = nextCall(
+        ringing,
+        { do: 'answer', device: 'tabB12345' },
+        2,
+        at(5),
+      ) as CallInfo;
       expect(callNow(on, at(3600)).status).toBe('ongoing');
       expect(callNow(on, at(7 * 3600)).status).toBe('ended');
-      expect(nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(90))).toBe('This call has ended');
+      expect(
+        nextCall(ringing, { do: 'answer', device: 'tabB12345' }, 2, at(90)),
+      ).toBe('This call has ended');
     });
 
     it('call lines from each side', () => {
       const ended = { ...ringing, status: 'ended' as const, duration: 45 };
       expect(callLine(ended, 2)).toBe('📞 Voice call · 0:45');
-      expect(callLine({ ...ringing, status: 'missed' }, 2)).toBe('📞 Missed voice call');
-      expect(callLine({ ...ringing, status: 'missed' }, 1)).toBe('📞 Voice call · no answer');
-      expect(callLine({ ...ringing, kind: 'video', status: 'declined', reason: 'busy' }, 1)).toBe('📹 Video call · busy');
-      expect(callLine({ ...ringing, status: 'cancelled' }, 2)).toBe('📞 Missed voice call');
-      expect(preview({ kind: 'CALL', call: ended, viewer: 1 })).toBe('📞 Voice call · 0:45');
+      expect(callLine({ ...ringing, status: 'missed' }, 2)).toBe(
+        '📞 Missed voice call',
+      );
+      expect(callLine({ ...ringing, status: 'missed' }, 1)).toBe(
+        '📞 Voice call · no answer',
+      );
+      expect(
+        callLine(
+          { ...ringing, kind: 'video', status: 'declined', reason: 'busy' },
+          1,
+        ),
+      ).toBe('📹 Video call · busy');
+      expect(callLine({ ...ringing, status: 'cancelled' }, 2)).toBe(
+        '📞 Missed voice call',
+      );
+      expect(preview({ kind: 'CALL', call: ended, viewer: 1 })).toBe(
+        '📞 Voice call · 0:45',
+      );
       expect(durationText(3723)).toBe('1:02:03');
     });
 
     it('reads calls back safely', () => {
-      expect(callOf({ call: { status: 'ringing', by: '4', kind: 'video', started_at: 'x' } })?.by).toBe(4);
+      expect(
+        callOf({
+          call: { status: 'ringing', by: '4', kind: 'video', started_at: 'x' },
+        })?.by,
+      ).toBe(4);
       expect(callOf({ call: { status: 'hacked', by: 4 } })).toBeNull();
       expect(callOf({})).toBeNull();
       expect(isDevice('tab_1234')).toBe(true);
@@ -254,64 +422,122 @@ describe('connect rules', () => {
   describe('group calls', () => {
     const T0 = Date.parse('2026-12-09T10:00:00Z');
     const at = (sec: number) => T0 + sec * 1000;
-    const person = (u: number, d = `tab${u}abcdef`): CallMember => ({ u, d, s: `sess${u}`.padEnd(32, '0'), t: 'ticket', at: new Date(T0).toISOString() });
+    const person = (u: number, d = `tab${u}abcdef`): CallMember => ({
+      u,
+      d,
+      s: `sess${u}`.padEnd(32, '0'),
+      t: 'ticket',
+      at: new Date(T0).toISOString(),
+    });
 
     it('starts with the caller in it and lets others join', () => {
       const c = newGroupCall('voice', person(1), T0);
-      expect(c).toMatchObject({ mode: 'sfu', status: 'ongoing', by: 1, joined: [1], peak: 1 });
-      const j = joinCall(c, person(2), at(10)) as { call: CallInfo; replaced: CallMember | null };
+      expect(c).toMatchObject({
+        mode: 'sfu',
+        status: 'ongoing',
+        by: 1,
+        joined: [1],
+        peak: 1,
+      });
+      const j = joinCall(c, person(2), at(10)) as {
+        call: CallInfo;
+        replaced: CallMember | null;
+      };
       expect(j.call.members!.map((m) => m.u)).toEqual([1, 2]);
       expect(j.call.joined).toEqual([1, 2]);
       expect(j.call.peak).toBe(2);
       expect(j.replaced).toBeNull();
-      expect(callLine(j.call, 3)).toBe('📞 Voice call · 2 in call');
+      // The chat line reads the clock (old calls count as over), so pin it.
+      jest.useFakeTimers({ now: at(20) });
+      try {
+        expect(callLine(j.call, 3)).toBe('📞 Voice call · 2 in call');
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('joining again from another tab takes over from the old tab', () => {
-      const c = (joinCall(newGroupCall('video', person(1), T0), person(2), at(5)) as any).call as CallInfo;
-      const again = joinCall(c, person(2, 'phoneTab99'), at(20)) as { call: CallInfo; replaced: CallMember | null };
-      expect(again.call.members!.map((m) => m.d)).toEqual(['tab1abcdef', 'phoneTab99']);
+      const c = (
+        joinCall(newGroupCall('video', person(1), T0), person(2), at(5)) as any
+      ).call as CallInfo;
+      const again = joinCall(c, person(2, 'phoneTab99'), at(20)) as {
+        call: CallInfo;
+        replaced: CallMember | null;
+      };
+      expect(again.call.members!.map((m) => m.d)).toEqual([
+        'tab1abcdef',
+        'phoneTab99',
+      ]);
       expect(again.replaced?.d).toBe('tab2abcdef');
       expect(again.call.joined).toEqual([1, 2]);
     });
 
     it('is full at the limit, and a finished call cannot be joined', () => {
       let c = newGroupCall('voice', person(1), T0);
-      for (let u = 2; u <= GROUP_CALL_MAX; u++) c = (joinCall(c, person(u), at(u)) as any).call;
+      for (let u = 2; u <= GROUP_CALL_MAX; u++)
+        c = (joinCall(c, person(u), at(u)) as any).call;
       expect(c.members).toHaveLength(GROUP_CALL_MAX);
       expect(joinCall(c, person(99), at(60))).toMatch(/full/);
       const ended = leaveCall(c, () => true, at(600));
       expect(joinCall(ended, person(99), at(601))).toBe('This call has ended');
-      expect(joinCall({ ...c, mode: 'p2p' }, person(99), at(60))).toBe("This isn't a group call");
+      expect(joinCall({ ...c, mode: 'p2p' }, person(99), at(60))).toBe(
+        "This isn't a group call",
+      );
     });
 
     it('the last one out ends it, with its length from the start', () => {
-      const c = (joinCall(newGroupCall('voice', person(1), T0), person(2), at(5)) as any).call as CallInfo;
+      const c = (
+        joinCall(newGroupCall('voice', person(1), T0), person(2), at(5)) as any
+      ).call as CallInfo;
       const one = leaveCall(c, (m) => m.u === 1, at(100));
       expect(one.status).toBe('ongoing');
       expect(one.members!.map((m) => m.u)).toEqual([2]);
       expect(leaveCall(one, (m) => m.u === 7, at(120))).toBe(one); // not in it: no change
       const done = leaveCall(one, (m) => m.u === 2, at(750));
-      expect(done).toMatchObject({ status: 'ended', duration: 750, members: [], reason: 'hangup' });
+      expect(done).toMatchObject({
+        status: 'ended',
+        duration: 750,
+        members: [],
+        reason: 'hangup',
+      });
       expect(callLine(done, 1)).toBe('📞 Voice call · 12:30');
       expect(leaveCall(done, () => true, at(800))).toBe(done);
     });
 
     it('pages that closed without leaving: no length; a forgotten call is over', () => {
       const c = newGroupCall('video', person(1), T0);
-      expect(leaveCall(c, () => true, at(300), 'lost')).toMatchObject({ status: 'ended', duration: null, reason: 'lost' });
-      expect(callNow(c, at(7 * 3600))).toMatchObject({ status: 'ended', members: [] });
+      expect(leaveCall(c, () => true, at(300), 'lost')).toMatchObject({
+        status: 'ended',
+        duration: null,
+        reason: 'lost',
+      });
+      expect(callNow(c, at(7 * 3600))).toMatchObject({
+        status: 'ended',
+        members: [],
+      });
       expect(callNow({ ...c, members: [] }, at(10)).status).toBe('ended');
       expect(isLiveCall(c, at(60))).toBe(true);
       expect(nextCall(c, { do: 'end' }, 1, at(10))).toMatch(/group call/);
     });
 
     it('reads group calls back safely (bad members are dropped)', () => {
-      const raw = { call: { mode: 'sfu', status: 'ongoing', by: 1, kind: 'voice', started_at: 'x', members: [person(1), { u: 2, d: '<bad>', s: 'x', t: 1 }, null], joined: [1, 'z', 2] } };
+      const raw = {
+        call: {
+          mode: 'sfu',
+          status: 'ongoing',
+          by: 1,
+          kind: 'voice',
+          started_at: 'x',
+          members: [person(1), { u: 2, d: '<bad>', s: 'x', t: 1 }, null],
+          joined: [1, 'z', 2],
+        },
+      };
       const c = callOf(raw)!;
       expect(c.members!.map((m) => m.u)).toEqual([1]);
       expect(c.joined).toEqual([1, 2]);
-      expect(callOf({ call: { ...raw.call, mode: 'weird' } })!.mode).toBe('p2p');
+      expect(callOf({ call: { ...raw.call, mode: 'weird' } })!.mode).toBe(
+        'p2p',
+      );
     });
   });
 

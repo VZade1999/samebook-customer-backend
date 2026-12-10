@@ -11,6 +11,8 @@ interface SendMailInput {
   /** Hidden recipients (e.g. a reminder to many people). */
   bcc?: string;
   replyTo?: string;
+  /** The sender's name shown in the inbox, e.g. "Asha Mehta via SameBook". */
+  fromName?: string;
   /** A calendar invite (.ics text) that mail apps add to the calendar. */
   icalEvent?: { method: 'REQUEST' | 'CANCEL'; content: string };
 }
@@ -50,19 +52,35 @@ export class MailService {
     return !!this.getTransporter();
   }
 
+  /** The mailbox emails go out from (SMTP_USER), when it's an email address. */
+  get sender(): string | null {
+    const user = String(this.config.get<string>('SMTP_USER') || '').trim();
+    return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(user) ? user : null;
+  }
+
   async sendMail(input: SendMailInput): Promise<boolean> {
-    const log = this.appLogger.forContext('MailService', 'sendMail', { to: input.to });
+    const log = this.appLogger.forContext('MailService', 'sendMail', {
+      to: input.to,
+    });
     const transporter = this.getTransporter();
 
     if (!transporter) {
-      log.warn('SMTP not configured (SMTP_HOST/SMTP_USER/SMTP_PASS missing) — skipping send');
+      log.warn(
+        'SMTP not configured (SMTP_HOST/SMTP_USER/SMTP_PASS missing) — skipping send',
+      );
       return false;
     }
 
-    const from = this.config.get<string>('SMTP_USER');
+    const address = this.config.get<string>('SMTP_USER') as string;
+    const name = (input.fromName || '')
+      .replace(/[\r\n"<>]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    const from = name ? { name, address } : address;
 
     try {
-      await transporter.sendMail({
+      const info = await transporter.sendMail({
         from,
         to: input.to,
         subject: input.subject,
@@ -70,9 +88,26 @@ export class MailService {
         html: input.html,
         ...(input.bcc ? { bcc: input.bcc } : {}),
         ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-        ...(input.icalEvent ? { icalEvent: { method: input.icalEvent.method.toLowerCase(), filename: 'invite.ics', content: input.icalEvent.content } } : {}),
+        ...(input.icalEvent
+          ? {
+              icalEvent: {
+                method: input.icalEvent.method.toLowerCase(),
+                filename: 'invite.ics',
+                content: input.icalEvent.content,
+              },
+            }
+          : {}),
       });
-      log.info('Email sent successfully');
+      // What the mail server said, so a lost email can be traced.
+      const rejected = (info?.rejected || []).map(String);
+      const reply = String(info?.response || '').slice(0, 160);
+      if (rejected.length)
+        log.warn(
+          `Some addresses were refused: ${rejected.join(', ')} | server: ${reply}`,
+        );
+      log.info(
+        `Email sent successfully (accepted ${(info?.accepted || []).length}) | server: ${reply}`,
+      );
       return true;
     } catch (err) {
       log.error('Failed to send email', err);
