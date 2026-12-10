@@ -12,7 +12,9 @@
 //   POST /publish          From the backend only, signed with HMAC-SHA256 of
 //                          "<x-sb-ts>.<body>" using REALTIME_SECRET.
 //                          Body: { company_id, user_ids: number[], event }.
-//   POST /schedule         From the backend only (signed the same way):
+//                          Answers { sent, away: ids with no tab on screen }
+//                          (step 5: they get a phone notification instead).
+//   POST /schedule        From the backend only (signed the same way):
 //                          { company_id, at: ms | null, url } — wake the backend
 //                          at `at` for meeting reminders (step 4). The company's
 //                          Durable Object keeps one alarm; when it rings it POSTs
@@ -48,6 +50,8 @@ interface SocketInfo {
   s: Status;
   /** A meeting guest (outside the company). */
   g?: 1;
+  /** 0 = the page is hidden right now (the phone is locked, another app or tab is in front). */
+  v?: 0;
 }
 
 const enc = new TextEncoder();
@@ -233,6 +237,16 @@ export class CompanyHub extends DurableObject<Env> {
     return status;
   }
 
+  /** Has this person a SameBook tab on screen right now (not hidden)? */
+  private onScreen(userId: number): boolean {
+    for (const ws of this.ctx.getWebSockets(`u${userId}`)) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const i = this.info(ws);
+      if (i && !i.g && i.v !== 0) return true;
+    }
+    return false;
+  }
+
   private sendTo(userIds: number[], event: unknown, skip?: WebSocket): number {
     const text = JSON.stringify(event);
     let sent = 0;
@@ -295,7 +309,10 @@ export class CompanyHub extends DurableObject<Env> {
 
     if (url.pathname === '/publish') {
       const p = (await req.json()) as { user_ids: number[]; event: unknown };
-      return json({ sent: this.sendTo(ids(p.user_ids), p.event) });
+      const to = ids(p.user_ids);
+      // away = no SameBook tab on screen (none open, or only hidden ones):
+      // the backend sends those people a phone notification instead.
+      return json({ sent: this.sendTo(to, p.event), away: to.filter((id) => !this.onScreen(id)) });
     }
 
     return new Response('Not found', { status: 404 });
@@ -345,6 +362,12 @@ export class CompanyHub extends DurableObject<Env> {
       }
       case 'presence': {
         ws.send(JSON.stringify({ t: 'presence', presence: this.presence() }));
+        return;
+      }
+      case 'screen': {
+        // Shown / hidden right now (no delay, unlike away): decides phone notifications.
+        const { v: _old, ...rest } = me;
+        ws.serializeAttachment((m.v === false ? { ...rest, v: 0 } : rest) satisfies SocketInfo);
         return;
       }
       case 'signal': {

@@ -132,7 +132,9 @@ describe('AI Assistant abilities', () => {
     const names = AI_TOOLS.map((t) => t.name);
     expect(new Set(names).size).toBe(names.length);
     for (const t of AI_TOOLS) {
-      expect(t.permissions.length).toBeGreaterThan(0);
+      // Chat & Meetings is for everyone in a company that has the add-on: the add-on is its check.
+      if (t.module === 'connect') expect(t.permissions).toEqual([]);
+      else expect(t.permissions.length).toBeGreaterThan(0);
       expect(t.parameters.type).toBe('object');
       expect(t.description.length).toBeLessThan(450);
       for (const r of t.parameters.required || []) expect(declaredArgs(t)).toContain(r);
@@ -160,6 +162,8 @@ describe('AI Assistant abilities', () => {
       'update_company',
       'receive_goods',
       'record_expense',
+      'send_message',
+      'schedule_meeting',
     ]) {
       expect(confirm).toContain(n);
       expect(typeof TOOL_BY_NAME.get(n)!.prepare).toBe('function');

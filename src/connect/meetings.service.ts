@@ -38,6 +38,7 @@ import {
   rruleFor,
   whenText,
 } from './meetings.rules';
+import { ConnectSettingsService } from './connect-settings.service';
 import { RealtimeService } from './realtime.service';
 
 const MIN = 60_000;
@@ -98,6 +99,7 @@ export class MeetingsService {
     private readonly mail: MailService,
     private readonly modules: CompanyModulesService,
     private readonly appLogger: AppLogger,
+    private readonly settings: ConnectSettingsService,
   ) {}
 
   // ── reading ─────────────────────────────────────────────────────────────
@@ -310,6 +312,7 @@ export class MeetingsService {
 
   async create(a: Actor, body: any, origin: unknown) {
     this.chat.assertUse(a);
+    await this.settings.assert(a, 'meetings');
     const input = cleanMeeting(body);
     if (typeof input === 'string') throw bad(input);
     const me = Number(a.user_id);

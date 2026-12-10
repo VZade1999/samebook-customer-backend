@@ -510,3 +510,72 @@ export const likePattern = (raw: unknown): string | null => {
   if (s.length < 2) return null;
   return `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 };
+
+// ── Settings (who may create groups / schedule meetings) ────────────────────
+
+export type WhoMay = 'everyone' | 'roles';
+export type SettingKey = 'groups' | 'meetings';
+export const MAX_SETTING_ROLES = 50;
+
+export interface ConnectSettings {
+  groups_by: WhoMay;
+  group_role_ids: number[];
+  meetings_by: WhoMay;
+  meeting_role_ids: number[];
+}
+
+/** No row yet: everyone may (the owner's rule, 8 Dec 2026). */
+export const DEFAULT_SETTINGS: ConnectSettings = { groups_by: 'everyone', group_role_ids: [], meetings_by: 'everyone', meeting_role_ids: [] };
+
+const roleIdsOf = (raw: unknown): number[] => {
+  if (Array.isArray(raw)) return idList(raw, MAX_SETTING_ROLES);
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    return idList(JSON.parse(raw), MAX_SETTING_ROLES);
+  } catch {
+    return [];
+  }
+};
+
+/** A connect_settings row (or none) → settings. "Only roles" with no role left falls back to everyone. */
+export function settingsOf(row: any): ConnectSettings {
+  if (!row) return { ...DEFAULT_SETTINGS };
+  const groupRoles = roleIdsOf(row.group_role_ids);
+  const meetingRoles = roleIdsOf(row.meeting_role_ids);
+  return {
+    groups_by: row.groups_by === 'roles' && groupRoles.length ? 'roles' : 'everyone',
+    group_role_ids: groupRoles,
+    meetings_by: row.meetings_by === 'roles' && meetingRoles.length ? 'roles' : 'everyone',
+    meeting_role_ids: meetingRoles,
+  };
+}
+
+/** An Admin's changes → new settings (only the company's own roles), or a plain error. */
+export function cleanSettings(body: any, current: ConnectSettings, companyRoleIds: number[]): ConnectSettings | string {
+  const out = { ...current };
+  const pick = (byKey: 'groups_by' | 'meetings_by', idsKey: 'group_role_ids' | 'meeting_role_ids', what: string): string | null => {
+    const by = body?.[byKey];
+    if (by === undefined) return null;
+    if (by !== 'everyone' && by !== 'roles') return 'Pick who may do this';
+    const ids = by === 'roles' ? idList(body?.[idsKey], MAX_SETTING_ROLES + 1).filter((id) => companyRoleIds.includes(id)) : [];
+    if (ids.length > MAX_SETTING_ROLES) return `Pick at most ${MAX_SETTING_ROLES} roles`;
+    if (by === 'roles' && !ids.length) return `Pick at least one role that may ${what}, or choose Everyone`;
+    out[byKey] = by;
+    out[idsKey] = ids;
+    return null;
+  };
+  return pick('groups_by', 'group_role_ids', 'create groups') || pick('meetings_by', 'meeting_role_ids', 'schedule meetings') || out;
+}
+
+/** May this person create groups / schedule meetings? Admins (connect.manage) always may. */
+export function mayDo(what: SettingKey, s: ConnectSettings, a: Actor, myRoleIds: number[]): boolean {
+  if (canManage(a)) return true;
+  const [by, ids] = what === 'groups' ? [s.groups_by, s.group_role_ids] : [s.meetings_by, s.meeting_role_ids];
+  if (by === 'everyone') return true;
+  return myRoleIds.some((r) => ids.includes(Number(r)));
+}
+
+export const NOT_ALLOWED: Record<SettingKey, string> = {
+  groups: 'In your company only some roles can create groups. Ask an Admin.',
+  meetings: 'In your company only some roles can schedule meetings. Ask an Admin.',
+};

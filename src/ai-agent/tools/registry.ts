@@ -2,6 +2,7 @@ import type Groq from 'groq-sdk';
 import { challanTools } from './challans';
 import { accountTools } from './accounts';
 import { companyTools } from './company';
+import { connectTools } from './connect';
 import { customerTools } from './customers';
 import { invoiceTools } from './invoices';
 import { overviewTools } from './overview';
@@ -20,12 +21,13 @@ export const AI_TOOLS: readonly AiTool[] = [
   ...invoiceTools,
   ...purchaseTools,
   ...accountTools,
+  ...connectTools,
   ...companyTools,
 ];
 
 export const TOOL_BY_NAME: ReadonlyMap<string, AiTool> = new Map(AI_TOOLS.map((t) => [t.name, t]));
 
-export const GROUP_ORDER = ['Overview', 'Customers', 'Products & stock', 'Quotations', 'Delivery challans', 'Invoices', 'Purchases', 'Accounts', 'Company'];
+export const GROUP_ORDER = ['Overview', 'Customers', 'Products & stock', 'Quotations', 'Delivery challans', 'Invoices', 'Purchases', 'Accounts', 'Chat & Meetings', 'Company'];
 
 /** The definition the AI sees (name, short description, arguments). */
 export const toModelTool = (t: AiTool): Groq.Chat.ChatCompletionTool => ({

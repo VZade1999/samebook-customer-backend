@@ -43,6 +43,9 @@ import { PurchaseBillsService } from '../purchases/purchase-bills.service';
 import { LedgerService } from '../accounts/ledger.service';
 import { MoneyService } from '../accounts/money.service';
 import { ReportsService } from '../accounts/reports.service';
+import { ChatService } from '../connect/chat.service';
+import { ConnectSettingsService } from '../connect/connect-settings.service';
+import { MeetingsService } from '../connect/meetings.service';
 import { DocumentExtractionError, extractTextFromDocument } from './document-extraction.util';
 
 /** A refusal the controller sends as this HTTP status with a plain message. */
@@ -114,8 +117,11 @@ export class AiAssistantService {
     ledger: LedgerService,
     money: MoneyService,
     reports: ReportsService,
+    chat: ChatService,
+    meetings: MeetingsService,
+    connectSettings: ConnectSettingsService,
   ) {
-    this.services = { customers, directory, products, catalog, stock, quotations, challans, invoices, dashboard, company, lookup, purchaseOrders, suppliers, bills, ledger, money, reports };
+    this.services = { customers, directory, products, catalog, stock, quotations, challans, invoices, dashboard, company, lookup, purchaseOrders, suppliers, bills, ledger, money, reports, chat, meetings, connectSettings };
     if (!this.pool.ready) {
       this.appLogger.forContext('AiAssistantService', 'constructor').error('No AI provider configured (GEMINI_API_KEY / CEREBRAS_API_KEY / GROQ_API_KEY)');
     }

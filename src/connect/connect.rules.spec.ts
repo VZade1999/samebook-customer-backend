@@ -37,6 +37,10 @@ import {
   recordTypesFor,
   refKey,
   refsOf,
+  DEFAULT_SETTINGS,
+  cleanSettings,
+  mayDo,
+  settingsOf,
 } from './connect.rules';
 
 const staff = (user_id: number): Actor => ({
@@ -545,5 +549,44 @@ describe('connect rules', () => {
     expect(likePattern('a')).toBeNull();
     expect(likePattern('50%_off')).toBe('%50\\%\\_off%');
     expect(likePattern('  mcb  ')).toBe('%mcb%');
+  });
+});
+
+describe('settings: who may create groups / schedule meetings', () => {
+  const admin: Actor = { company_id: 1, user_id: 9, permissions: ['connect.manage'] };
+  const priya: Actor = { company_id: 1, user_id: 4, permissions: [] };
+  const SALES = 11;
+  const STAFF = 12;
+
+  it('everyone may until an Admin says otherwise', () => {
+    expect(settingsOf(null)).toEqual(DEFAULT_SETTINGS);
+    expect(mayDo('groups', DEFAULT_SETTINGS, priya, [])).toBe(true);
+    expect(mayDo('meetings', DEFAULT_SETTINGS, priya, [])).toBe(true);
+  });
+
+  it('"only these roles" lets those roles (and Admins) in, nobody else', () => {
+    const s = settingsOf({ groups_by: 'roles', group_role_ids: '[11]', meetings_by: 'everyone', meeting_role_ids: null });
+    expect(s.groups_by).toBe('roles');
+    expect(mayDo('groups', s, priya, [STAFF])).toBe(false);
+    expect(mayDo('groups', s, priya, [STAFF, SALES])).toBe(true);
+    expect(mayDo('groups', s, admin, [])).toBe(true);
+    expect(mayDo('meetings', s, priya, [STAFF])).toBe(true);
+  });
+
+  it('a stored "only roles" with no roles left (all deleted) falls back to everyone', () => {
+    expect(settingsOf({ groups_by: 'roles', group_role_ids: '[]' }).groups_by).toBe('everyone');
+    expect(settingsOf({ meetings_by: 'roles', meeting_role_ids: 'not json' }).meetings_by).toBe('everyone');
+  });
+
+  it('cleans what an Admin sends: only the company’s roles, at least one, changes only what was sent', () => {
+    const roles = [SALES, STAFF];
+    const out = cleanSettings({ groups_by: 'roles', group_role_ids: [SALES, 999, SALES] }, DEFAULT_SETTINGS, roles);
+    expect(out).toEqual({ ...DEFAULT_SETTINGS, groups_by: 'roles', group_role_ids: [SALES] });
+    expect(cleanSettings({ meetings_by: 'roles', meeting_role_ids: [999] }, DEFAULT_SETTINGS, roles)).toBe(
+      'Pick at least one role that may schedule meetings, or choose Everyone',
+    );
+    expect(cleanSettings({ groups_by: 'admins' }, DEFAULT_SETTINGS, roles)).toBe('Pick who may do this');
+    const back = cleanSettings({ groups_by: 'everyone', group_role_ids: [SALES] }, out as any, roles);
+    expect(back).toEqual(DEFAULT_SETTINGS);
   });
 });

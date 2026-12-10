@@ -15,6 +15,9 @@ import type { PurchaseBillsService } from '../../purchases/purchase-bills.servic
 import type { LedgerService } from '../../accounts/ledger.service';
 import type { MoneyService } from '../../accounts/money.service';
 import type { ReportsService } from '../../accounts/reports.service';
+import type { ChatService } from '../../connect/chat.service';
+import type { MeetingsService } from '../../connect/meetings.service';
+import type { ConnectSettingsService } from '../../connect/connect-settings.service';
 import type { RecordType, ToolKind } from '../ai-agent.rules';
 
 /** The signed-in person, from their login token (never from the AI). */
@@ -47,6 +50,10 @@ export interface AiServices {
   ledger: LedgerService;
   money: MoneyService;
   reports: ReportsService;
+  /** Chat & Meetings (add-on): my chats and messages, meetings, who may schedule. */
+  chat: ChatService;
+  meetings: MeetingsService;
+  connectSettings: ConnectSettingsService;
 }
 
 export interface ToolContext {

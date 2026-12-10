@@ -33,6 +33,7 @@ import {
 } from './connect.rules';
 import { ChatFilesService, IncomingFile } from './chat-files.service';
 import { ChatRecordsService } from './chat-records.service';
+import { ConnectSettingsService } from './connect-settings.service';
 import { RealtimeService } from './realtime.service';
 
 interface Member {
@@ -72,6 +73,7 @@ export class ChatService {
     private readonly live: RealtimeService,
     private readonly notifications: NotificationsService,
     private readonly records: ChatRecordsService,
+    private readonly settings: ConnectSettingsService,
   ) {}
 
   // ── access ──────────────────────────────────────────────────────────────
@@ -348,6 +350,7 @@ export class ChatService {
 
   async createGroup(a: Actor, body: any) {
     this.assertUse(a);
+    await this.settings.assert(a, 'groups');
     const title = cleanLine(body?.title, MAX_TITLE);
     if (!title) throw bad('Give the group a name');
     const description = cleanLine(body?.description, MAX_DESCRIPTION) || null;

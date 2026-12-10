@@ -79,3 +79,17 @@ npx wrangler deploy
 ```
 
 On Vercel (backend), set `PUBLIC_API_URL` to the backend's own public address (`https://samebook-customer-backend-dev.vercel.app`) so the Worker knows where to call. Without it, the backend uses Vercel's `VERCEL_PROJECT_PRODUCTION_URL`.
+
+## Update of 10 Dec 2026: phone notifications (deploy once)
+
+- **Who is away:** `POST /publish` now also answers `away`, the people with no SameBook tab on screen. The backend sends them a phone notification (Web Push) instead.
+- **On screen or not:** the page sends `{"t":"screen","v":false}` the moment it's hidden (phone locked, another app in front) and `true` when it's back. Online/away status still waits 2 minutes, as before.
+
+Nothing to set up in Cloudflare. Deploy as before:
+
+```
+cd customer-backend.service/realtime-worker
+npx wrangler deploy
+```
+
+Until this is deployed, everything works but no phone notifications go out. The backend also needs `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` on Vercel.

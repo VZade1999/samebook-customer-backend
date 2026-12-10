@@ -27,6 +27,8 @@ import { ChatRecordsService } from './chat-records.service';
 import { ChatService } from './chat.service';
 import { MeetingsService } from './meetings.service';
 import { ConnectError } from './connect-db';
+import { ConnectSettingsService } from './connect-settings.service';
+import { PushService } from './push.service';
 import { Actor, CONNECT_MODULE } from './connect.rules';
 
 /** RFC 6266 / 5987 Content-Disposition that survives non-ASCII names. */
@@ -52,6 +54,8 @@ export class ConnectController {
     private readonly recordCards: ChatRecordsService,
     private readonly calls: ChatCallsService,
     private readonly meetings: MeetingsService,
+    private readonly settings: ConnectSettingsService,
+    private readonly push: PushService,
     private readonly appLogger: AppLogger,
   ) {}
 
@@ -161,6 +165,46 @@ export class ConnectController {
   @Throttle({ default: { limit: 1500, ttl: 60_000 } })
   media(@Req() req: Request, @Res() res: Response, @Param('op') op: string, @Body() body: any) {
     return this.send(res, 'media', () => this.calls.media(this.actor(req), op, body || {}));
+  }
+
+  // ── settings (step 5) ──────────────────────────────────────────────────
+
+  /** May I create groups / schedule meetings? Admins also get the settings and the company's roles. */
+  @Get('/settings')
+  getSettings(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'getSettings', () => this.settings.view(this.actor(req)));
+  }
+
+  @Put('/settings')
+  saveSettings(@Req() req: Request, @Res() res: Response, @Body() body: any) {
+    return this.send(res, 'saveSettings', () => this.settings.save(this.actor(req), body), 'Settings saved');
+  }
+
+  // ── phone notifications (step 5) ───────────────────────────────────────
+
+  /** Are notifications set up on the server (the key to subscribe with), and my devices. */
+  @Get('/push')
+  pushStatus(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'pushStatus', () => this.push.status(this.actor(req)));
+  }
+
+  /** Turn on for this browser: { subscription, device }. */
+  @Post('/push')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  pushOn(@Req() req: Request, @Res() res: Response, @Body() body: any) {
+    return this.send(res, 'pushOn', () => this.push.subscribe(this.actor(req), body, req.headers['user-agent']), 'Notifications on');
+  }
+
+  /** Turn off: { endpoint } for this browser or { id } for one of my devices. */
+  @Post('/push/remove')
+  pushOff(@Req() req: Request, @Res() res: Response, @Body() body: any) {
+    return this.send(res, 'pushOff', () => this.push.unsubscribe(this.actor(req), body), 'Notifications off');
+  }
+
+  @Post('/push/test')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  pushTest(@Req() req: Request, @Res() res: Response) {
+    return this.send(res, 'pushTest', () => this.push.test(this.actor(req)), 'Test sent');
   }
 
   // ── meetings (step 4) ──────────────────────────────────────────────────

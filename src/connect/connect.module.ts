@@ -9,6 +9,8 @@ import { ConnectController } from './connect.controller';
 import { MeetPublicController } from './meet-public.controller';
 import { MeetingsService } from './meetings.service';
 import { ConnectDb } from './connect-db';
+import { ConnectSettingsService } from './connect-settings.service';
+import { PushService } from './push.service';
 import { RealtimeService } from './realtime.service';
 
 /**
@@ -22,8 +24,19 @@ import { RealtimeService } from './realtime.service';
 @Module({
   imports: [MailModule],
   controllers: [ConnectController, MeetPublicController],
-  providers: [ConnectDb, ChatService, ChatFilesService, ChatRecordsService, ChatCallsService, MeetingsService, RealtimeService, { provide: DriveStorage, useValue: driveStorage }],
-  exports: [ChatService, RealtimeService],
+  providers: [
+    ConnectDb,
+    ChatService,
+    ChatFilesService,
+    ChatRecordsService,
+    ChatCallsService,
+    MeetingsService,
+    ConnectSettingsService,
+    PushService,
+    RealtimeService,
+    { provide: DriveStorage, useValue: driveStorage },
+  ],
+  exports: [ChatService, MeetingsService, ConnectSettingsService, RealtimeService],
 })
 export class ConnectModule {
   constructor(@Inject('DATABASE_CONNECTION') dbProvider: any) {

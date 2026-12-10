@@ -23,11 +23,35 @@ export interface RealtimeEvent {
 const TOKEN_TTL_S = 10 * 60;
 const PUBLISH_TIMEOUT_MS = 2500;
 
+/**
+ * Who didn't have SameBook open on screen when an event went out: a list from
+ * the Worker, 'all' when the relay is off or failed (nobody got it live), or
+ * null when the Worker didn't say (an older Worker).
+ */
+export type Away = number[] | 'all' | null;
+export type AfterPublish = (companyId: number, userIds: number[], event: RealtimeEvent, away: Away) => Promise<void>;
+
 @Injectable()
 export class RealtimeService {
   private lastFailureLog = 0;
+  private readonly after: AfterPublish[] = [];
 
   constructor(private readonly appLogger: AppLogger) {}
+
+  /** Runs after every publish (phone notifications for people who are away). */
+  afterPublish(fn: AfterPublish) {
+    this.after.push(fn);
+  }
+
+  private async runAfter(companyId: number, userIds: number[], event: RealtimeEvent, away: Away) {
+    for (const fn of this.after) {
+      try {
+        await fn(companyId, userIds, event, away);
+      } catch (err) {
+        this.appLogger.forContext('RealtimeService', 'afterPublish', { companyId, type: event.t }).warn(`After-publish step failed: ${(err as any)?.message || err}`);
+      }
+    }
+  }
 
   private warnedBadUrl = false;
 
@@ -142,7 +166,14 @@ export class RealtimeService {
    */
   async publish(companyId: number, userIds: number[], event: RealtimeEvent): Promise<boolean> {
     const to = [...new Set(userIds.map(Number))].filter((n) => Number.isInteger(n) && n > 0);
-    if (!this.enabled || !to.length) return false;
+    if (!to.length) return false;
+    const { ok, away } = await this.deliver(companyId, to, event);
+    await this.runAfter(companyId, to, event, away);
+    return ok;
+  }
+
+  private async deliver(companyId: number, to: number[], event: RealtimeEvent): Promise<{ ok: boolean; away: Away }> {
+    if (!this.enabled) return { ok: false, away: 'all' };
     const body = JSON.stringify({ company_id: Number(companyId), user_ids: to, event });
     const ts = String(Math.floor(Date.now() / 1000));
     const sig = createHmac('sha256', this.secret!).update(`${ts}.${body}`).digest('hex');
@@ -156,7 +187,9 @@ export class RealtimeService {
         signal: ctrl.signal,
       });
       if (!res.ok) throw new Error(`relay answered ${res.status}`);
-      return true;
+      const reply: any = await res.json().catch(() => null);
+      const away: Away = Array.isArray(reply?.away) ? reply.away.map(Number).filter((n: number) => to.includes(n)) : null;
+      return { ok: true, away };
     } catch (err: any) {
       // At most one log line a minute: a dead relay shouldn't flood the logs.
       if (Date.now() - this.lastFailureLog > 60_000) {
@@ -165,7 +198,7 @@ export class RealtimeService {
           .forContext('RealtimeService', 'publish', { companyId, type: event.t })
           .warn(`Live update not delivered (${err?.name === 'AbortError' ? 'timeout' : err?.message || err})`);
       }
-      return false;
+      return { ok: false, away: 'all' };
     } finally {
       clearTimeout(timer);
     }

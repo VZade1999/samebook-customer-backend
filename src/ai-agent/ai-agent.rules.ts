@@ -29,7 +29,7 @@ export const DOCUMENT_TEXT_MAX = 6000;
 
 export type ToolKind = 'read' | 'write' | 'confirm';
 export type ActionStatus = 'PENDING' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED' | 'EXPIRED';
-export type RecordType = 'customer' | 'product' | 'quotation' | 'challan' | 'invoice' | 'warehouse' | 'company' | 'purchase_order' | 'supplier_bill' | 'customer_ledger' | 'supplier_ledger' | 'expense';
+export type RecordType = 'customer' | 'product' | 'quotation' | 'challan' | 'invoice' | 'warehouse' | 'company' | 'purchase_order' | 'supplier_bill' | 'customer_ledger' | 'supplier_ledger' | 'expense' | 'chat' | 'meeting';
 
 // ── Settings ────────────────────────────────────────────────────────────────
 
@@ -291,6 +291,10 @@ export function recordLink(type: RecordType, id: number): string {
       return `/app/ledger?party=supplier:${id}`;
     case 'expense':
       return `/app/expenses?open=expense:${id}`;
+    case 'chat':
+      return `/app/chat?c=${id}`;
+    case 'meeting':
+      return `/app/meetings?m=${id}`;
     default:
       return '/app/companies';
   }
