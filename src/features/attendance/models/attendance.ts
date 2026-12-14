@@ -10,6 +10,19 @@ export interface attendanceAttributes {
   work_date: string;
   total_minutes?: number;
   notes?: string;
+  work_mode?: string | null;
+  office_id?: number | null;
+  distance_m?: number | null;
+  punch_in_lat?: number | null;
+  punch_in_lng?: number | null;
+  punch_in_accuracy_m?: number | null;
+  punch_out_lat?: number | null;
+  punch_out_lng?: number | null;
+  remote_status?: string | null;
+  remote_reason?: string | null;
+  reviewed_by?: number | null;
+  reviewed_at?: Date | null;
+  review_note?: string | null;
   created_at?: Date;
   updated_at?: Date;
 }
@@ -21,6 +34,19 @@ export type attendanceOptionalAttributes =
   | 'punch_out'
   | 'total_minutes'
   | 'notes'
+  | 'work_mode'
+  | 'office_id'
+  | 'distance_m'
+  | 'punch_in_lat'
+  | 'punch_in_lng'
+  | 'punch_in_accuracy_m'
+  | 'punch_out_lat'
+  | 'punch_out_lng'
+  | 'remote_status'
+  | 'remote_reason'
+  | 'reviewed_by'
+  | 'reviewed_at'
+  | 'review_note'
   | 'created_at'
   | 'updated_at';
 export type attendanceCreationAttributes = Optional<
@@ -40,6 +66,19 @@ export class attendance
   work_date!: string;
   total_minutes?: number;
   notes?: string;
+  work_mode?: string | null;
+  office_id?: number | null;
+  distance_m?: number | null;
+  punch_in_lat?: number | null;
+  punch_in_lng?: number | null;
+  punch_in_accuracy_m?: number | null;
+  punch_out_lat?: number | null;
+  punch_out_lng?: number | null;
+  remote_status?: string | null;
+  remote_reason?: string | null;
+  reviewed_by?: number | null;
+  reviewed_at?: Date | null;
+  review_note?: string | null;
   created_at?: Date;
   updated_at?: Date;
 
@@ -80,6 +119,19 @@ export class attendance
           type: DataTypes.STRING(255),
           allowNull: true,
         },
+        work_mode: { type: DataTypes.STRING(10), allowNull: true },
+        office_id: { type: DataTypes.BIGINT, allowNull: true },
+        distance_m: { type: DataTypes.INTEGER, allowNull: true },
+        punch_in_lat: { type: DataTypes.DECIMAL(10, 7), allowNull: true },
+        punch_in_lng: { type: DataTypes.DECIMAL(10, 7), allowNull: true },
+        punch_in_accuracy_m: { type: DataTypes.INTEGER, allowNull: true },
+        punch_out_lat: { type: DataTypes.DECIMAL(10, 7), allowNull: true },
+        punch_out_lng: { type: DataTypes.DECIMAL(10, 7), allowNull: true },
+        remote_status: { type: DataTypes.STRING(10), allowNull: true },
+        remote_reason: { type: DataTypes.STRING(255), allowNull: true },
+        reviewed_by: { type: DataTypes.BIGINT, allowNull: true },
+        reviewed_at: { type: DataTypes.DATE, allowNull: true },
+        review_note: { type: DataTypes.STRING(255), allowNull: true },
         created_at: {
           type: DataTypes.DATE,
           allowNull: true,

@@ -11,6 +11,8 @@ export interface attendance_settingsAttributes {
   half_day_minutes: number;
   full_day_minutes: number;
   weekly_offs: string;
+  remote_policy?: string;
+  onboarding_items?: string | null;
   updated_by?: number;
   created_at?: Date;
   updated_at?: Date;
@@ -27,6 +29,8 @@ export type attendance_settingsOptionalAttributes =
   | 'half_day_minutes'
   | 'full_day_minutes'
   | 'weekly_offs'
+  | 'remote_policy'
+  | 'onboarding_items'
   | 'updated_by'
   | 'created_at'
   | 'updated_at';
@@ -48,6 +52,8 @@ export class attendance_settings
   half_day_minutes!: number;
   full_day_minutes!: number;
   weekly_offs!: string;
+  remote_policy?: string;
+  onboarding_items?: string | null;
   updated_by?: number;
   created_at?: Date;
   updated_at?: Date;
@@ -101,6 +107,8 @@ export class attendance_settings
           allowNull: false,
           defaultValue: '0',
         },
+        remote_policy: { type: DataTypes.STRING(10), allowNull: false, defaultValue: 'ALLOW' },
+        onboarding_items: { type: DataTypes.TEXT, allowNull: true },
         updated_by: {
           type: DataTypes.BIGINT,
           allowNull: true,

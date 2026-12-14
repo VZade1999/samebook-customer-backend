@@ -25,6 +25,11 @@ export interface AttendanceSettingsView {
   weekly_offs: number[];
   shift_minutes: number;
   is_default: boolean;
+  /** ALLOW / APPROVAL / BLOCK — what happens when someone punches in away from the office. */
+  remote_policy: string;
+  /** Set when a person's own shift replaced the company timings. */
+  shift_id?: number | null;
+  shift_name?: string | null;
 }
 
 export interface AttendanceSettingsRow {
@@ -35,6 +40,19 @@ export interface AttendanceSettingsRow {
   half_day_minutes?: number | null;
   full_day_minutes?: number | null;
   weekly_offs?: string | null;
+  remote_policy?: string | null;
+}
+
+/** A row of attendance_shifts (times as HH:mm or HH:mm:ss). */
+export interface ShiftRow {
+  id: number;
+  name: string;
+  shift_start: string;
+  shift_end: string;
+  grace_minutes: number;
+  half_day_minutes: number;
+  full_day_minutes: number;
+  weekly_offs: string;
 }
 
 export interface HolidayInput {
@@ -48,6 +66,10 @@ export interface SessionInput {
   punch_out?: Date | string | null;
   total_minutes?: number | null;
   notes?: string | null;
+  work_mode?: string | null;
+  remote_status?: string | null;
+  distance_m?: number | null;
+  office_id?: number | null;
 }
 
 export interface LeaveInput {
@@ -79,6 +101,14 @@ export interface DayStatus {
   worked_on_off: boolean;
   holiday_name: string | null;
   leave: DayLeaveInfo | null;
+  /** OFFICE / REMOTE from the first punch of the day; null = not checked. */
+  work_mode: string | null;
+  /** Remote days only: null (no approval needed) / pending / approved. */
+  remote_status: string | null;
+  distance_m: number | null;
+  office_id: number | null;
+  /** A Remote day the manager rejected: the punch doesn't count. */
+  remote_rejected: boolean;
 }
 
 export interface AttendanceStats {
@@ -95,6 +125,7 @@ export interface AttendanceStats {
   overtime_minutes: number;
   avg_worked_minutes: number;
   attendance_percent: number;
+  remote_days: number;
 }
 
 export interface StatusContextInput {
@@ -106,6 +137,8 @@ export interface StatusContextInput {
   // users.created_at (Date, converted into the company tz) or a YYYY-MM-DD
   // string already in the company tz; null/undefined = no lower bound.
   joinDate?: Date | string | null;
+  /** Last working day (YYYY-MM-DD); later days are NA. */
+  exitDate?: string | null;
 }
 
 export const DEFAULT_TIMEZONE = 'Asia/Kolkata';
@@ -113,7 +146,7 @@ export const AUTO_PUNCH_OUT_MARKER = 'Auto punched-out';
 
 export const DEFAULT_ATTENDANCE_SETTINGS: Omit<
   AttendanceSettingsView,
-  'shift_minutes' | 'is_default'
+  'shift_minutes' | 'is_default' | 'remote_policy' | 'shift_id' | 'shift_name'
 > = {
   timezone: DEFAULT_TIMEZONE,
   shift_start: '09:30',
@@ -123,6 +156,10 @@ export const DEFAULT_ATTENDANCE_SETTINGS: Omit<
   full_day_minutes: 480,
   weekly_offs: [0],
 };
+
+const REMOTE_POLICY_VALUES = ['ALLOW', 'APPROVAL', 'BLOCK'];
+const normalizeRemotePolicy = (v: unknown) =>
+  typeof v === 'string' && REMOTE_POLICY_VALUES.includes(v) ? v : 'ALLOW';
 
 // ---------------------------------------------------------------------------
 // Timezone helpers
@@ -293,6 +330,7 @@ export const normalizeSettings = (
       weekly_offs: [...d.weekly_offs],
       shift_minutes: timeToMinutes(d.shift_end) - timeToMinutes(d.shift_start),
       is_default: true,
+      remote_policy: 'ALLOW',
     };
   }
   const shift_start = normalizeTime(row.shift_start, d.shift_start);
@@ -309,6 +347,33 @@ export const normalizeSettings = (
     weekly_offs: parseWeeklyOffs(row.weekly_offs),
     shift_minutes: shiftMinutes,
     is_default: false,
+    remote_policy: normalizeRemotePolicy(row.remote_policy),
+  };
+};
+
+/**
+ * A person's own shift replaces the company timings and weekly offs; the
+ * timezone and remote rule stay the company's. A broken shift row is ignored.
+ */
+export const applyShift = (
+  base: AttendanceSettingsView,
+  shift: ShiftRow | null | undefined,
+): AttendanceSettingsView => {
+  if (!shift) return base;
+  const start = normalizeTime(shift.shift_start, '');
+  const end = normalizeTime(shift.shift_end, '');
+  if (!start || !end || timeToMinutes(end) <= timeToMinutes(start)) return base;
+  return {
+    ...base,
+    shift_start: start,
+    shift_end: end,
+    grace_minutes: intOr(shift.grace_minutes, base.grace_minutes),
+    half_day_minutes: intOr(shift.half_day_minutes, base.half_day_minutes),
+    full_day_minutes: intOr(shift.full_day_minutes, base.full_day_minutes),
+    weekly_offs: parseWeeklyOffs(shift.weekly_offs),
+    shift_minutes: timeToMinutes(end) - timeToMinutes(start),
+    shift_id: Number(shift.id),
+    shift_name: shift.name,
   };
 };
 
@@ -323,8 +388,11 @@ interface PreparedContext {
   now: Date;
   today: string;
   joinDate: string | null;
+  exitDate: string | null;
   holidaysByDate: Map<string, string>;
   sessionsByDate: Map<string, SessionInput[]>;
+  /** Dates whose only punches were Remote days the manager rejected. */
+  rejectedRemoteDates: Set<string>;
   leaves: LeaveInput[];
 }
 
@@ -334,11 +402,16 @@ const prepare = (input: StatusContextInput): PreparedContext => {
   for (const h of input.holidays) holidaysByDate.set(String(h.holiday_date).slice(0, 10), h.name);
 
   const sessionsByDate = new Map<string, SessionInput[]>();
+  const rejectedRemoteDates = new Set<string>();
   for (const s of input.sessions) {
     const key =
       typeof s.work_date === 'string'
         ? s.work_date.slice(0, 10)
         : toZonedDateString(s.work_date, tz);
+    if (s.remote_status === 'rejected') {
+      rejectedRemoteDates.add(key);
+      continue;
+    }
     const list = sessionsByDate.get(key) || [];
     list.push(s);
     sessionsByDate.set(key, list);
@@ -356,13 +429,21 @@ const prepare = (input: StatusContextInput): PreparedContext => {
       : toZonedDateString(new Date(input.joinDate), tz);
   }
 
+  for (const key of sessionsByDate.keys()) rejectedRemoteDates.delete(key);
+  const exitDate =
+    typeof input.exitDate === 'string' && isValidDateString(input.exitDate.slice(0, 10))
+      ? input.exitDate.slice(0, 10)
+      : null;
+
   return {
     settings: input.settings,
     now: input.now,
     today: toZonedDateString(input.now, tz),
     joinDate,
+    exitDate,
     holidaysByDate,
     sessionsByDate,
+    rejectedRemoteDates,
     leaves: input.leaves.filter((l) => (l.status ?? 'approved') === 'approved'),
   };
 };
@@ -471,9 +552,15 @@ const computeDayFromContext = (ctx: PreparedContext, date: string): DayStatus =>
     worked_on_off: false,
     holiday_name: holidayName,
     leave,
+    work_mode: null,
+    remote_status: null,
+    distance_m: null,
+    office_id: null,
+    remote_rejected: ctx.rejectedRemoteDates.has(date),
   };
 
   if (ctx.joinDate && date < ctx.joinDate) return day;
+  if (ctx.exitDate && date > ctx.exitDate) return day;
 
   const isHoliday = holidayName !== null;
   const isWeeklyOff = settings.weekly_offs.includes(weekday);
@@ -481,6 +568,11 @@ const computeDayFromContext = (ctx: PreparedContext, date: string): DayStatus =>
   const summary = sessions.length ? summarizeSessions(ctx, date, sessions) : null;
 
   const fillSession = (s: SessionSummary) => {
+    const first = sessions[0];
+    day.work_mode = first?.work_mode ?? null;
+    day.remote_status = first?.work_mode === 'REMOTE' ? first.remote_status ?? null : null;
+    day.distance_m = first?.distance_m ?? null;
+    day.office_id = first?.office_id ?? null;
     day.punch_in = s.punch_in.toISOString();
     day.punch_out = s.punch_out ? s.punch_out.toISOString() : null;
     day.worked_minutes = s.worked;
@@ -563,8 +655,10 @@ export const computeStats = (days: DayStatus[], today: string): AttendanceStats 
   let totalWorked = 0;
   let overtime = 0;
   let daysWorked = 0;
+  let remoteDays = 0;
 
   for (const d of days) {
+    if (d.work_mode === 'REMOTE' && d.punch_in) remoteDays++;
     totalWorked += d.worked_minutes;
     overtime += d.overtime_minutes;
     if (d.worked_minutes > 0) daysWorked++;
@@ -619,6 +713,7 @@ export const computeStats = (days: DayStatus[], today: string): AttendanceStats 
     overtime_minutes: overtime,
     avg_worked_minutes: daysWorked ? Math.round(totalWorked / daysWorked) : 0,
     attendance_percent: Math.round(percent * 10) / 10,
+    remote_days: remoteDays,
   };
 };
 

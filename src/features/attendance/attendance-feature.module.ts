@@ -1,6 +1,7 @@
 import { Inject, Module } from '@nestjs/common';
 import { AttendanceModule } from './attendance/attendance.module';
 import { LeaveModule } from './leave/leave.module';
+import { HrModule } from './hr/hr.module';
 import { registerAttendanceModels } from './attendance.models';
 
 /**
@@ -12,7 +13,7 @@ import { registerAttendanceModels } from './attendance.models';
  * on its controllers (see src/company-modules).
  */
 @Module({
-  imports: [AttendanceModule, LeaveModule],
+  imports: [AttendanceModule, LeaveModule, HrModule],
 })
 export class AttendanceFeatureModule {
   // Registered in the constructor (not onModuleInit): Nest instantiates the

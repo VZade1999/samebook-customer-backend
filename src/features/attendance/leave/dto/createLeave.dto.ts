@@ -1,6 +1,7 @@
 import {
   IsDateString,
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -26,6 +27,11 @@ export class CreateLeaveDto {
   @ValidateIf((dto) => dto.leave_type === 'HALF_DAY')
   @IsIn(['AM', 'PM'])
   half_day_period?: 'AM' | 'PM';
+
+  /** Required once the company has set up leave types. */
+  @IsOptional()
+  @IsInt()
+  leave_type_id?: number;
 
   @IsNotEmpty()
   @IsString()

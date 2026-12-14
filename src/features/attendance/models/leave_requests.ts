@@ -14,6 +14,11 @@ export interface leave_requestsAttributes {
   reviewed_by?: number;
   reviewed_at?: Date;
   review_note?: string;
+  leave_type_id?: number | null;
+  days?: number | null;
+  cancelled_by?: number | null;
+  cancelled_at?: Date | null;
+  cancel_note?: string | null;
   created_at?: Date;
   updated_at?: Date;
 }
@@ -28,6 +33,11 @@ export type leave_requestsOptionalAttributes =
   | 'reviewed_by'
   | 'reviewed_at'
   | 'review_note'
+  | 'leave_type_id'
+  | 'days'
+  | 'cancelled_by'
+  | 'cancelled_at'
+  | 'cancel_note'
   | 'created_at'
   | 'updated_at';
 export type leave_requestsCreationAttributes = Optional<
@@ -51,6 +61,11 @@ export class leave_requests
   reviewed_by?: number;
   reviewed_at?: Date;
   review_note?: string;
+  leave_type_id?: number | null;
+  days?: number | null;
+  cancelled_by?: number | null;
+  cancelled_at?: Date | null;
+  cancel_note?: string | null;
   created_at?: Date;
   updated_at?: Date;
 
@@ -109,6 +124,11 @@ export class leave_requests
           type: DataTypes.STRING(255),
           allowNull: true,
         },
+        leave_type_id: { type: DataTypes.BIGINT, allowNull: true },
+        days: { type: DataTypes.DECIMAL(5, 1), allowNull: true },
+        cancelled_by: { type: DataTypes.BIGINT, allowNull: true },
+        cancelled_at: { type: DataTypes.DATE, allowNull: true },
+        cancel_note: { type: DataTypes.STRING(255), allowNull: true },
         created_at: {
           type: DataTypes.DATE,
           allowNull: true,

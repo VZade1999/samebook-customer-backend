@@ -1,4 +1,5 @@
 import {
+  applyShift,
   buildAttendanceMonth,
   computeAttendanceDay,
   computeStats,
@@ -77,6 +78,7 @@ describe('attendance-status.util', () => {
         weekly_offs: [0],
         shift_minutes: 540,
         is_default: true,
+        remote_policy: 'ALLOW',
       });
     });
 
@@ -429,6 +431,63 @@ describe('attendance-status.util', () => {
       const d = nyDay('2026-03-08', '10:30', '19:30');
       expect(d.status).toBe('LATE');
       expect(d.late_minutes).toBe(60);
+    });
+  });
+
+  describe('remote days, exit date and shifts', () => {
+    it('carries Office / Remote onto the day', () => {
+      const d = day('2026-11-10', {
+        sessions: [session('2026-11-10', '09:20', '18:40', { work_mode: 'REMOTE', remote_status: 'pending', distance_m: 3400, office_id: 1 })],
+      });
+      expect(d).toMatchObject({ status: 'PRESENT', work_mode: 'REMOTE', remote_status: 'pending', distance_m: 3400, remote_rejected: false });
+      const o = day('2026-11-10', { sessions: [session('2026-11-10', '09:20', '18:40', { work_mode: 'OFFICE', remote_status: 'pending' })] });
+      expect(o).toMatchObject({ work_mode: 'OFFICE', remote_status: null });
+    });
+
+    it('a rejected Remote day does not count', () => {
+      const d = day('2026-11-10', {
+        sessions: [session('2026-11-10', '09:20', '18:40', { work_mode: 'REMOTE', remote_status: 'rejected' })],
+      });
+      expect(d).toMatchObject({ status: 'ABSENT', remote_rejected: true, punch_in: null, worked_minutes: 0 });
+    });
+
+    it('days after the exit date are not counted', () => {
+      const input: StatusContextInput = { settings, holidays: [], sessions: [], leaves: [], now: NOW, exitDate: '2026-11-05' };
+      const month = buildAttendanceMonth(input, '2026-11');
+      expect(month.days.find((x) => x.date === '2026-11-06')?.status).toBe('NA');
+      expect(month.days.find((x) => x.date === '2026-11-05')?.status).toBe('ABSENT');
+    });
+
+    it('counts Remote days in the month', () => {
+      const input: StatusContextInput = {
+        settings,
+        holidays: [],
+        sessions: [
+          session('2026-11-09', '09:30', '18:30', { work_mode: 'REMOTE' }),
+          session('2026-11-10', '09:30', '18:30', { work_mode: 'OFFICE' }),
+        ],
+        leaves: [],
+        now: NOW,
+      };
+      expect(buildAttendanceMonth(input, '2026-11').stats.remote_days).toBe(1);
+    });
+
+    it("a person's shift replaces the company timings", () => {
+      const s = applyShift(settings, {
+        id: 4, name: 'Late', shift_start: '11:00:00', shift_end: '20:00:00',
+        grace_minutes: 10, half_day_minutes: 240, full_day_minutes: 480, weekly_offs: '0,6',
+      });
+      expect(s).toMatchObject({ shift_start: '11:00', shift_end: '20:00', grace_minutes: 10, weekly_offs: [0, 6], shift_minutes: 540, shift_id: 4, shift_name: 'Late', timezone: 'Asia/Kolkata' });
+      // 10:45 is late for the company (09:30) but on time for this shift
+      const d = computeAttendanceDay(
+        { settings: s, holidays: [], sessions: [session('2026-11-10', '10:45', '19:50')], leaves: [], now: NOW },
+        '2026-11-10',
+      );
+      expect(d.status).toBe('PRESENT');
+      expect(d.late_minutes).toBe(0);
+      // a broken shift (end before start) is ignored
+      expect(applyShift(settings, { id: 5, name: 'Bad', shift_start: '20:00', shift_end: '08:00', grace_minutes: 0, half_day_minutes: 0, full_day_minutes: 0, weekly_offs: '' })).toBe(settings);
+      expect(applyShift(settings, null)).toBe(settings);
     });
   });
 });

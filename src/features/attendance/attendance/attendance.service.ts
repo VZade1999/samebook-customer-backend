@@ -20,6 +20,8 @@ import {
   toZonedDateString,
   zonedDateTimeToUtc,
 } from './attendance-status.util';
+import { HrDataService } from '../hr/hr-data.service';
+import { classifyLocation, decidePunch, formatDistance, isValidLatLng, remotePolicyFor } from '../hr/hr.rules';
 
 // Punch in/out/today/history/calendar are self-service: they resolve to the
 // caller's own rows (req.user.user_id, set by AuthGuard from the JWT).
@@ -48,7 +50,27 @@ export class AttendanceService {
   constructor(
     @Inject('DATABASE_CONNECTION') private dbProvider: any,
     private readonly appLogger: AppLogger,
+    private readonly hr: HrDataService,
   ) {}
+
+  private get Offices() {
+    return this.dbProvider.db.attendance_offices;
+  }
+
+  /** Per-person facts used by every view: profile, shift-adjusted settings, join/exit dates. */
+  private async peopleContext(companyId: number) {
+    const [profiles, shifts, offices] = await Promise.all([
+      this.hr.profiles(companyId),
+      this.hr.shifts(companyId),
+      this.hr.offices(companyId, false),
+    ]);
+    return {
+      profiles,
+      shiftsById: new Map<number, any>(shifts.map((x) => [x.id, x])),
+      officeName: new Map<number, string>(offices.map((o) => [o.id, o.name])),
+      offices: offices.map((o) => ({ id: o.id, name: o.name, is_active: o.is_active })),
+    };
+  }
 
   private get Attendance() {
     return this.dbProvider.db.attendance;
@@ -181,6 +203,24 @@ export class AttendanceService {
       };
     }
 
+    // Where are they? No offices set up = no check (same as before offices existed).
+    const [offices, profile] = await Promise.all([
+      this.hr.offices(requester.companyId),
+      this.hr.profileOf(requester.userId, requester.companyId),
+    ]);
+    const exitDate = profile?.exit_date ? String(profile.exit_date).slice(0, 10) : null;
+    if (exitDate && exitDate < today) {
+      return { success: false, message: `Your last working day was ${exitDate} — ask your Admin if this is wrong` };
+    }
+    const located = data.lat !== undefined && data.lng !== undefined && isValidLatLng(data.lat, data.lng);
+    const point = located ? { lat: Number(data.lat), lng: Number(data.lng), accuracy_m: data.accuracy_m ?? null } : null;
+    const verdict = classifyLocation(HrDataService.pins(offices), point, profile?.office_id);
+    const decision = decidePunch(verdict, remotePolicyFor(settings.remote_policy, profile?.remote_rule));
+    if (!decision.ok) {
+      log.warn('Punch-in rejected by the remote rule');
+      return { success: false, message: decision.message };
+    }
+
     try {
       const record = await this.Attendance.create({
         user_id: requester.userId,
@@ -188,9 +228,34 @@ export class AttendanceService {
         punch_in: now,
         work_date: today,
         notes: data.notes ?? null,
+        work_mode: verdict.mode,
+        office_id: verdict.office_id,
+        distance_m: verdict.distance_m,
+        punch_in_lat: point ? point.lat : null,
+        punch_in_lng: point ? point.lng : null,
+        punch_in_accuracy_m: point && point.accuracy_m !== null ? Math.round(Number(point.accuracy_m)) : null,
+        remote_status: decision.remote_status,
+        remote_reason: verdict.mode === 'REMOTE' ? data.remote_reason?.trim() || null : null,
       });
       log.info('Punched in successfully');
-      return { success: true, message: 'Punched in successfully', data: record };
+      if (decision.remote_status === 'pending') {
+        const me = await this.Users.findOne({ where: { id: requester.userId }, attributes: ['first_name', 'last_name', 'email'] });
+        const where = verdict.located && verdict.distance_m !== null
+          ? `${formatDistance(verdict.distance_m)} from ${verdict.office_name}`
+          : 'location unknown';
+        await this.hr.notifyApprovers(requester.companyId, requester.userId, {
+          type: 'remote_requested',
+          title: `${me ? displayName(me) : 'Someone'} punched in Remote (${where}) — approve?`,
+          body: data.remote_reason?.trim() || null,
+          entityType: 'attendance',
+          entityId: Number(record.id),
+        });
+      }
+      return {
+        success: true,
+        message: decision.message ? `Punched in · ${decision.message}` : 'Punched in successfully',
+        data: record,
+      };
     } catch (err) {
       log.error('DB error while punching in', err);
       throw new Error('DATABASE_ERROR');
@@ -226,10 +291,12 @@ export class AttendanceService {
     );
 
     try {
+      const outLocated = data.lat !== undefined && data.lng !== undefined && isValidLatLng(data.lat, data.lng);
       await openSession.update({
         punch_out: now,
         total_minutes: totalMinutes,
         ...(data.notes !== undefined && { notes: data.notes }),
+        ...(outLocated && { punch_out_lat: Number(data.lat), punch_out_lng: Number(data.lng) }),
       });
       log.info('Punched out successfully');
       return { success: true, message: 'Punched out successfully', data: openSession };
@@ -251,6 +318,7 @@ export class AttendanceService {
           user_id: requester.userId,
           work_date: toZonedDateString(new Date(), settings.timezone),
         },
+        include: [{ model: this.Offices, as: 'office', attributes: ['id', 'name'], required: false }],
         order: [['punch_in', 'DESC']],
       });
       return { success: true, message: "Today's attendance fetched", data: record };
@@ -467,13 +535,16 @@ export class AttendanceService {
       month: monthParam,
     });
 
-    const settings = await this.loadSettings(requester.companyId);
+    const base = await this.loadSettings(requester.companyId);
     const now = new Date();
-    const month = monthParam || currentMonthIn(now, settings.timezone);
+    const month = monthParam || currentMonthIn(now, base.timezone);
     const range = parseMonth(month);
     if (!range) return { success: false, message: 'month must be in YYYY-MM format' };
 
     try {
+      const people = await this.peopleContext(requester.companyId);
+      const profile = people.profiles.get(Number(requester.userId)) ?? null;
+      const settings = HrDataService.settingsFor(base, profile, people.shiftsById);
       const [holidays, leaves, sessions, user] = await Promise.all([
         this.loadHolidays(requester.companyId, range.start, range.end),
         this.loadApprovedLeaves(requester.companyId, range.start, range.end, requester.userId),
@@ -492,13 +563,35 @@ export class AttendanceService {
       ]);
 
       const result = buildAttendanceMonth(
-        { settings, holidays, leaves, sessions, now, joinDate: user?.created_at ?? null },
+        {
+          settings,
+          holidays,
+          leaves,
+          sessions,
+          now,
+          joinDate: HrDataService.joinDateOf(profile, user?.created_at),
+          exitDate: profile?.exit_date ? String(profile.exit_date).slice(0, 10) : null,
+        },
         month,
       );
       return {
         success: true,
         message: 'Attendance calendar fetched',
-        data: { month, settings, days: result.days, stats: result.stats, today: result.today },
+        data: {
+          month,
+          settings,
+          days: result.days,
+          stats: result.stats,
+          today: result.today,
+          offices: people.offices,
+          me: {
+            employee_code: profile?.employee_code ?? null,
+            joining_date: profile?.joining_date ? String(profile.joining_date).slice(0, 10) : null,
+            office_id: profile?.office_id ? Number(profile.office_id) : null,
+            office_name: profile?.office_id ? people.officeName.get(Number(profile.office_id)) ?? null : null,
+            shift_name: settings.shift_name ?? null,
+          },
+        },
       };
     } catch (err) {
       log.error('DB error while fetching attendance calendar', err);
@@ -516,10 +609,10 @@ export class AttendanceService {
     const today = toZonedDateString(now, settings.timezone);
 
     try {
-      const [employees, sessions, leaves, holidays] = await Promise.all([
+      const [employees, sessions, leaves, holidays, people] = await Promise.all([
         this.Users.findAll({
           where: { company_id: requester.companyId, is_active: 1 },
-          attributes: ['id', 'first_name', 'last_name', 'email', 'created_at'],
+          attributes: ['id', 'first_name', 'last_name', 'email', 'created_at', 'designation', 'department'],
         }),
         this.Attendance.findAll({
           where: { company_id: requester.companyId, work_date: today },
@@ -527,12 +620,15 @@ export class AttendanceService {
         }),
         this.loadApprovedLeaves(requester.companyId, today, today),
         this.loadHolidays(requester.companyId, today, today),
+        this.peopleContext(requester.companyId),
       ]);
 
       const sessionsByUser = this.groupByUser(sessions);
       const leavesByUser = this.groupByUser(leaves);
 
       const counts: Record<string, number> = {
+        remote: 0,
+        remote_pending: 0,
         total: 0,
         present: 0,
         late: 0,
@@ -555,25 +651,45 @@ export class AttendanceService {
         WEEKLY_OFF: 'off',
       };
 
-      const rows = employees.map((emp: any) => {
+      const stillHere = employees.filter((emp: any) => {
+        const exit = people.profiles.get(Number(emp.id))?.exit_date;
+        return !exit || String(exit).slice(0, 10) >= today;
+      });
+      const rows = stillHere.map((emp: any) => {
+        const profile = people.profiles.get(Number(emp.id)) ?? null;
+        const mySettings = HrDataService.settingsFor(settings, profile, people.shiftsById);
         const day = computeAttendanceDay(
           {
-            settings,
+            settings: mySettings,
             holidays,
             sessions: sessionsByUser.get(Number(emp.id)) || [],
             leaves: leavesByUser.get(Number(emp.id)) || [],
             now,
-            joinDate: emp.created_at ?? null,
+            joinDate: HrDataService.joinDateOf(profile, emp.created_at),
+            exitDate: profile?.exit_date ? String(profile.exit_date).slice(0, 10) : null,
           },
           today,
         );
         counts.total++;
         const key = countKey[day.status];
         if (key) counts[key]++;
+        if (day.work_mode === 'REMOTE' && day.punch_in) counts.remote++;
+        if (day.remote_status === 'pending') counts.remote_pending++;
         return {
           user_id: emp.id,
           name: displayName(emp),
           email: emp.email,
+          designation: emp.designation ?? null,
+          department: emp.department ?? null,
+          employee_code: profile?.employee_code ?? null,
+          shift_name: mySettings.shift_name ?? null,
+          shift_start: mySettings.shift_start,
+          work_mode: day.work_mode,
+          remote_status: day.remote_status,
+          remote_rejected: day.remote_rejected,
+          distance_m: day.distance_m,
+          office_name: day.office_id ? people.officeName.get(Number(day.office_id)) ?? null : null,
+          home_office: profile?.office_id ? people.officeName.get(Number(profile.office_id)) ?? null : null,
           status: day.status,
           punch_in: day.punch_in,
           punch_out: day.punch_out,
@@ -588,7 +704,7 @@ export class AttendanceService {
       return {
         success: true,
         message: "Team's attendance for today fetched",
-        data: { date: today, settings, counts, employees: sortByName(rows) },
+        data: { date: today, settings, counts, employees: sortByName(rows), offices: people.offices },
       };
     } catch (err) {
       log.error("DB error while fetching team's attendance for today", err);
@@ -612,10 +728,10 @@ export class AttendanceService {
     if (!range) return { success: false, message: 'month must be in YYYY-MM format' };
 
     try {
-      const [employees, sessions, leaves, holidays] = await Promise.all([
+      const [employees, sessions, leaves, holidays, people] = await Promise.all([
         this.Users.findAll({
           where: { company_id: requester.companyId, is_active: 1 },
-          attributes: ['id', 'first_name', 'last_name', 'email', 'created_at'],
+          attributes: ['id', 'first_name', 'last_name', 'email', 'created_at', 'designation', 'department'],
         }),
         this.Attendance.findAll({
           where: {
@@ -626,23 +742,34 @@ export class AttendanceService {
         }),
         this.loadApprovedLeaves(requester.companyId, range.start, range.end),
         this.loadHolidays(requester.companyId, range.start, range.end),
+        this.peopleContext(requester.companyId),
       ]);
 
       const sessionsByUser = this.groupByUser(sessions);
       const leavesByUser = this.groupByUser(leaves);
 
-      const summary = employees.map((emp: any) => {
+      // People who left before this month started aren't on the sheet.
+      const onSheet = employees.filter((emp: any) => {
+        const exit = people.profiles.get(Number(emp.id))?.exit_date;
+        return !exit || String(exit).slice(0, 10) >= range.start;
+      });
+      const summary = onSheet.map((emp: any) => {
+        const profile = people.profiles.get(Number(emp.id)) ?? null;
+        const mySettings = HrDataService.settingsFor(settings, profile, people.shiftsById);
         const empSessions = sessionsByUser.get(Number(emp.id)) || [];
-        const daysPresent = new Set(empSessions.map((s) => s.work_date)).size;
+        const daysPresent = new Set(
+          empSessions.filter((s) => s.remote_status !== 'rejected').map((s) => s.work_date),
+        ).size;
         const totalMinutes = empSessions.reduce((sum, s) => sum + (s.total_minutes || 0), 0);
         const result = buildAttendanceMonth(
           {
-            settings,
+            settings: mySettings,
             holidays,
             sessions: empSessions,
             leaves: leavesByUser.get(Number(emp.id)) || [],
             now,
-            joinDate: emp.created_at ?? null,
+            joinDate: HrDataService.joinDateOf(profile, emp.created_at),
+            exitDate: profile?.exit_date ? String(profile.exit_date).slice(0, 10) : null,
           },
           month,
         );
@@ -650,6 +777,11 @@ export class AttendanceService {
           user_id: emp.id,
           name: displayName(emp),
           email: emp.email,
+          designation: emp.designation ?? null,
+          department: emp.department ?? null,
+          employee_code: profile?.employee_code ?? null,
+          joining_date: profile?.joining_date ? String(profile.joining_date).slice(0, 10) : null,
+          shift_name: mySettings.shift_name ?? null,
           days_present: daysPresent,
           total_minutes: totalMinutes,
           sessions: empSessions,
