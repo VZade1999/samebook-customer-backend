@@ -33,6 +33,7 @@ import { AccountsModule } from './accounts/accounts.module';
 import { ConnectModule } from './connect/connect.module';
 import { DocumentSeriesModule } from './document-series/document-series.module';
 import { DocumentLinksModule } from './document-links/document-links.module';
+import { DocumentAddressModule } from './document-address/document-address.module';
 import { AccessModule } from './rbac/access.module';
 import { PlatformModule } from './platform/platform.module';
 import { ThrottlerBehindProxyGuard } from './middlewares/throttle.guard';
@@ -74,6 +75,7 @@ const ignoreLoadEnvFile = !(!NODE_ENV || NODE_ENV === 'local');
     NotificationsModule,
     DocumentSeriesModule,
     DocumentLinksModule,
+    DocumentAddressModule,
     // Add-on features
     AttendanceFeatureModule,
     TasksFeatureModule,

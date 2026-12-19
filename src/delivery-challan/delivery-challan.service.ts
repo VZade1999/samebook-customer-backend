@@ -23,6 +23,7 @@ import {
 } from './challan-insights.rules';
 import { BILLED_QTY_SQL, EPS as QTY_EPS, SENT_QTY_SQL, fullyBilledSql, liveInvoiceSql } from '../invoice/billing.rules';
 import { recordChallanStock } from '../stock/stock-ledger';
+import { missingAddress, orList, shipTo } from '../common/address.rules';
 import {
   ChallanItemDto,
   ChallanListDto,
@@ -413,6 +414,15 @@ export class DeliveryChallanService {
     return shipping?.state || billing?.state || null;
   }
 
+  /** Goods can't leave without a complete delivery address (the billing one when no delivery address was given). */
+  private assertDeliveryAddress(c: { billing_address_snapshot: unknown; shipping_address_snapshot: unknown; challan_number?: string | null }) {
+    const missing = missingAddress(shipTo(c.shipping_address_snapshot, c.billing_address_snapshot));
+    if (missing.length) {
+      const whose = c.challan_number ? `${c.challan_number}'s` : "The customer's";
+      throw new ChallanError(400, `${whose} delivery address has no ${orList(missing)} — fill it in with "Add address" first`);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Customer / address snapshots (same snapshot shape quotations use: the
   // customer_addresses row as JSON)
@@ -608,6 +618,11 @@ export class DeliveryChallanService {
         };
       }
     }
+
+    // ---- Where the goods go: a challan to a customer needs a complete
+    // delivery address (GST rule 55). "Add address" fills it in, on the
+    // quotation too, so this is never a dead end.
+    if (customerPart.customer_id && !isTransfer) this.assertDeliveryAddress(customerPart);
 
     // ---- Warehouses
     const fromId = input.from_warehouse_id ? Number(input.from_warehouse_id) : null;
@@ -1610,6 +1625,8 @@ export class DeliveryChallanService {
         if (challan.status !== 'DRAFT') {
           throw new ChallanError(400, 'Only draft challans can be dispatched');
         }
+        // A draft saved before addresses were required still can't leave without one.
+        if (challan.customer_id && challan.reason !== 'STOCK_TRANSFER') this.assertDeliveryAddress(challan);
 
         const items = await this.ChallanItems.findAll({
           where: { delivery_challan_id: id },

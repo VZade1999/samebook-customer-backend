@@ -64,6 +64,7 @@ import {
   statusAfterUnbill,
   suggestedTransport,
 } from './billing.rules';
+import { addressComplete, shipTo } from '../common/address.rules';
 
 /** JSON columns read with raw SQL arrive as strings (sometimes encoded twice). */
 const deepJson = (v: unknown): any => {
@@ -418,8 +419,12 @@ export class InvoiceService {
           has_invoice: Number(q.has_invoice) === 1 || q.has_invoice === true,
           to_bill_value: Math.round(Number(q.to_bill_value || 0) * 100) / 100,
           ready_challans: Number(q.ready_challans || 0),
-          billing_ok: this.validateAddress(billing_address_snapshot),
-          shipping_ok: this.validateAddress(shipping_address_snapshot),
+          billing_ok: addressComplete(billing_address_snapshot),
+          shipping_ok: addressComplete(shipTo(shipping_address_snapshot, billing_address_snapshot)),
+          address_missing: {
+            billing: missingAddress(billing_address_snapshot),
+            shipping: missingAddress(shipTo(shipping_address_snapshot, billing_address_snapshot)),
+          },
         };
       });
       return {
@@ -618,16 +623,20 @@ export class InvoiceService {
 
     // An invoice needs complete addresses (checked here so the preview says so
     // too). Delivery goes to where the challan says; a challan that didn't
-    // record its address falls back to the quotation's ship-to.
+    // record its address falls back to the quotation's ship-to, and a
+    // quotation without a delivery address ships to its billing address.
+    // "Add address" (POST /document-address) fills a gap even on a locked
+    // quotation, so these are never dead ends.
     const noBilling = missingAddress(primary.billing_address_snapshot);
     if (noBilling.length) {
-      throw new BadRequestException(`${primary.quotation_number}'s billing address has no ${orList(noBilling)} — update the quotation before invoicing`);
+      throw new BadRequestException(`${primary.quotation_number}'s billing address has no ${orList(noBilling)} — fill it in with "Add address"`);
     }
-    let shipping = challans.length ? challans[0].shipping_address_snapshot : primary.shipping_address_snapshot;
-    if (challans.length && missingAddress(shipping).length) shipping = primary.shipping_address_snapshot;
+    const quotationShipTo = shipTo(primary.shipping_address_snapshot, primary.billing_address_snapshot);
+    let shipping = challans.length ? challans[0].shipping_address_snapshot : quotationShipTo;
+    if (challans.length && missingAddress(shipping).length) shipping = quotationShipTo;
     const noShipping = missingAddress(shipping);
     if (noShipping.length) {
-      throw new BadRequestException(`${primary.quotation_number}'s shipping address has no ${orList(noShipping)} — update the quotation before invoicing`);
+      throw new BadRequestException(`${primary.quotation_number}'s delivery address has no ${orList(noShipping)} — fill it in with "Add address"`);
     }
 
     return {
@@ -703,6 +712,10 @@ export class InvoiceService {
       const quotations = await this.billingQuotations([quotationId, ...challans.map((c) => Number(c.quotation_id))], companyId);
       const ledger = await this.ledgerFor([...quotations.keys()]);
       const balance = ledger.filter((r) => Number(r.quotation_id) === quotationId).map(balanceOf);
+      // Where the goods went, as buildBill will take it: the challan's address,
+      // else the quotation's delivery (or billing) address.
+      const quotationShipTo = shipTo(quotation.shipping_address_snapshot, quotation.billing_address_snapshot);
+      const shipping = focus && addressComplete(focus.shipping_address_snapshot) ? focus.shipping_address_snapshot : quotationShipTo;
 
       return {
         success: true,
@@ -716,8 +729,10 @@ export class InvoiceService {
             grand_total: Number(quotation.grand_total || 0),
             transport_charges: Number(quotation.transport_charges || 0),
             has_live_invoice: quotation.has_live_invoice,
-            billing_ok: this.validateAddress(quotation.billing_address_snapshot),
-            shipping_ok: this.validateAddress(quotation.shipping_address_snapshot),
+            billing_ok: addressComplete(quotation.billing_address_snapshot),
+            shipping_ok: addressComplete(shipping),
+            // What "Add address" has to fill in before this can be invoiced.
+            address_missing: { billing: missingAddress(quotation.billing_address_snapshot), shipping: missingAddress(shipping) },
           },
           lines: balance,
           fully_billed: fullyBilled(balance),
@@ -826,9 +841,9 @@ export class InvoiceService {
       const billing = billingRow.toJSON();
       const shipping = shippingRow.toJSON();
       const noBilling = missingAddress(billing);
-      if (noBilling.length) throw new BadRequestException(`The billing address has no ${orList(noBilling)} — complete it in the customer first`);
+      if (noBilling.length) throw new BadRequestException(`The billing address has no ${orList(noBilling)} — fill it in with "Complete address"`);
       const noShipping = missingAddress(shipping);
-      if (noShipping.length) throw new BadRequestException(`The shipping address has no ${orList(noShipping)} — complete it in the customer first`);
+      if (noShipping.length) throw new BadRequestException(`The delivery address has no ${orList(noShipping)} — fill it in with "Complete address"`);
 
       // The place of supply picked on the form wins; else the addresses, else the GSTIN.
       const chosenPlace = body?.place_of_supply;
@@ -1564,33 +1579,4 @@ export class InvoiceService {
       throw error;
     }
   }
-
-  private validateAddress = (address: any) => {
-    if (!address) {
-      return false;
-    }
-
-    let parsed: any = address;
-    try {
-      while (typeof parsed === 'string') parsed = JSON.parse(parsed);
-    } catch {
-      return false;
-    }
-    if (!parsed || typeof parsed !== 'object') return false;
-
-    const requiredFields = [
-      'address_line_1',
-      'city',
-      'state',
-      'country',
-      'postal_code',
-    ];
-
-    return requiredFields.every(
-      (field) =>
-        parsed[field] !== null &&
-        parsed[field] !== undefined &&
-        String(parsed[field]).trim() !== '',
-    );
-  };
 }

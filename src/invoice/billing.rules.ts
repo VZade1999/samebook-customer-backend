@@ -413,33 +413,9 @@ const parseJson = (v: unknown): any => {
 };
 const clean = (v: unknown) => String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 
-/** What an invoice address must have (GST: the recipient's address with its state). */
-const ADDRESS_FIELDS: [string, string][] = [
-  ['address_line_1', 'address line'],
-  ['city', 'city'],
-  ['state', 'state'],
-  ['country', 'country'],
-  ['postal_code', 'PIN code'],
-];
-const deepParse = (v: unknown): any => {
-  let p: any = v;
-  try {
-    while (typeof p === 'string') p = JSON.parse(p);
-  } catch {
-    return null;
-  }
-  return p;
-};
-
-/** The parts an address is missing, in words ("address line", "PIN code"); [] when complete. */
-export const missingAddress = (snapshot: unknown): string[] => {
-  const a = deepParse(snapshot);
-  if (!a || typeof a !== 'object') return ADDRESS_FIELDS.map(([, label]) => label);
-  return ADDRESS_FIELDS.filter(([k]) => a[k] === null || a[k] === undefined || String(a[k]).trim() === '').map(([, label]) => label);
-};
-
-/** "a", "a or b", "a, b or c". */
-export const orList = (xs: string[]) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} or ${xs[xs.length - 1]}`);
+// What an invoice address must have (GST: the recipient's address with its
+// state) is one rule shared with challans: common/address.rules.
+export { missingAddress, orList } from '../common/address.rules';
 
 /** An address, reduced to the parts that make it the same place. */
 export const addressKey = (snapshot: unknown) => {

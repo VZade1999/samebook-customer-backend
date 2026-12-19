@@ -209,8 +209,9 @@ describe('challans on one invoice', () => {
     const full = { address_line_1: 'Plot 4', city: 'Pune', state: 'Maharashtra', country: 'India', postal_code: '411019' };
     expect(missingAddress(full)).toEqual([]);
     expect(missingAddress(JSON.stringify(JSON.stringify({ ...full, address_line_1: ' ' })))).toEqual(['address line']);
-    expect(missingAddress({ ...full, postal_code: null, country: '' })).toEqual(['country', 'PIN code']);
-    expect(missingAddress(null)).toHaveLength(5);
+    // An empty country means India — never asked for.
+    expect(missingAddress({ ...full, postal_code: null, country: '' })).toEqual(['PIN code']);
+    expect(missingAddress(null)).toHaveLength(4);
     expect(orList(['country', 'PIN code'])).toBe('country or PIN code');
     expect(orList(['a', 'b', 'c'])).toBe('a, b or c');
     expect(orList(['state'])).toBe('state');
