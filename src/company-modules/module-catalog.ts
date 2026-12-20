@@ -103,7 +103,7 @@ export const MODULE_CATALOG: readonly ModuleDefinition[] = [
     key: 'connect',
     name: 'Chat & Meetings',
     description:
-      'Chat with your colleagues one-to-one or in groups, call them one-to-one or as a group (voice or video, with screen sharing), share files, photos, quotations, invoices, customers and tasks, and turn a message into a task — live, inside your company only. Everyone in the company gets it. Scheduled meetings come next.',
+      'Chat with your colleagues one-to-one or in groups, call them one-to-one or as a group (voice or video, with screen sharing), share files, photos, quotations, invoices, customers and tasks, and turn a message into a task — live, inside your company only. Schedule meetings with an agenda, repeats, reminders and a guest link. Everyone in the company gets it.',
     core: false,
     plan: 'FREE',
     permissionPrefixes: ['connect.'],
