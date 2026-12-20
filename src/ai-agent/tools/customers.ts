@@ -21,6 +21,26 @@ const customerId = (args: Record<string, any>) => {
   return id;
 };
 
+/** The AI's arguments as POST /customer/:id/change-type takes them (prepare and run send the same). */
+function typeChangeBody(args: Record<string, any>) {
+  const to = String(args.to || '').toUpperCase();
+  if (to !== 'BUSINESS' && to !== 'INDIVIDUAL') throw new ToolRefusal('Business or Individual?');
+  const body: Record<string, any> = { to, update_documents: args.update_documents !== false };
+  if (textOf(args.display_name, 255)) body.display_name = textOf(args.display_name, 255);
+  if (textOf(args.reason, 255)) body.note = textOf(args.reason, 255);
+  if (to === 'BUSINESS') {
+    body.company_name = textOf(args.company_name, 255);
+    if (textOf(args.gst_number, 20)) body.gst_number = textOf(args.gst_number, 20);
+    if (typeof args.po_required === 'boolean') body.po_required = args.po_required;
+    const contact: Record<string, string> = {};
+    if (textOf(args.contact_first_name, 100)) contact.first_name = textOf(args.contact_first_name, 100) as string;
+    if (textOf(args.contact_last_name, 100)) contact.last_name = textOf(args.contact_last_name, 100) as string;
+    if (textOf(args.phone, 20)) contact.phone = textOf(args.phone, 20) as string;
+    body.contact = contact;
+  }
+  return body;
+}
+
 async function mustFind(ctx: ToolContext, id: number) {
   const c = await ctx.s.lookup.customerBrief(ctx.user.company_id, id);
   if (!c) throw new ToolRefusal('That customer was not found');
@@ -266,6 +286,58 @@ export const customerTools: AiTool[] = [
         message: r.ok ? `Updated customer ${label}` : r.message,
         record: r.ok ? { type: 'customer', id, label } : undefined,
         data: r.ok ? { id, updated: Object.keys(payload), link: recordLink('customer', id) } : { error: r.message },
+      };
+    },
+  },
+  {
+    name: 'change_customer_type',
+    group: 'Customers',
+    label: 'Change customer type',
+    description:
+      'Turn an Individual customer into a Business (needs company_name; GSTIN optional; the contact needs a last name and phone) or a Business into an Individual (removes GSTIN, company name, website, industry and PO rule; keeps the main contact and billing/delivery address). Open quotations and draft challans follow unless update_documents is false; invoices never change. Needs the person to press Confirm.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: 'Customer id' },
+        to: { type: 'string', enum: ['BUSINESS', 'INDIVIDUAL'] },
+        company_name: { type: 'string', description: 'Going Business: the registered business name' },
+        gst_number: { type: 'string', description: 'Going Business: GSTIN, if registered' },
+        display_name: { type: 'string', description: 'New name shown everywhere (optional)' },
+        contact_first_name: { type: 'string' },
+        contact_last_name: { type: 'string' },
+        phone: { type: 'string', description: "Contact's 10-digit mobile" },
+        po_required: { type: 'boolean' },
+        update_documents: { type: 'boolean', description: 'Default true' },
+        reason: { type: 'string' },
+      },
+      required: ['id', 'to'],
+    },
+    permissions: ['customers.edit'],
+    kind: 'confirm',
+    async prepare(args, ctx) {
+      const id = customerId(args);
+      const body = typeChangeBody(args);
+      const r = fromResult(await ctx.s.customerType.dryRun(id, body, { companyId: ctx.user.company_id, userId: ctx.user.user_id }), 'Could not check the change');
+      if (!r.ok) throw new ToolRefusal(r.message);
+      const name = r.data.name;
+      return {
+        summary: `Change ${name} to ${r.data.to === 'BUSINESS' ? 'a Business' : 'an Individual'}`,
+        details: r.data.lines,
+        args: { id, ...body },
+        record: { type: 'customer', id, label: name },
+      };
+    },
+    async run(args, ctx) {
+      const id = customerId(args);
+      const r = fromResult(
+        await ctx.s.customerType.apply(id, typeChangeBody(args), { companyId: ctx.user.company_id, userId: ctx.user.user_id }),
+        'Could not change the customer type',
+      );
+      return {
+        ok: r.ok,
+        message: r.message,
+        record: r.ok ? { type: 'customer', id, label: `Customer #${id}` } : undefined,
+        data: r.ok ? { id, ...r.data, link: recordLink('customer', id) } : { error: r.message },
       };
     },
   },

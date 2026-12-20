@@ -1,5 +1,6 @@
 import type { CustomerService } from '../../customers/customers.service';
 import type { CustomerDirectoryService } from '../../customers/customer-directory.service';
+import type { CustomerTypeService } from '../../customers/customer-type.service';
 import type { ProductService } from '../../products/products.service';
 import type { ProductCatalogService } from '../../products/product-catalog.service';
 import type { StockService } from '../../stock/stock.service';
@@ -33,6 +34,8 @@ export interface AiUser {
 export interface AiServices {
   customers: CustomerService;
   directory: CustomerDirectoryService;
+  /** Individual ↔ Business ("Change type"). */
+  customerType: CustomerTypeService;
   products: ProductService;
   catalog: ProductCatalogService;
   stock: StockService;

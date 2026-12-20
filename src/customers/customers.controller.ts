@@ -40,6 +40,7 @@ import { CurrentUser } from '../common/interfaces/urrent-user.interface';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { CustomerDirectoryService } from './customer-directory.service';
+import { CustomerTypeService, TypeResult } from './customer-type.service';
 
 // Reading customers stays open to every signed-in user of the company (the
 // quotation / invoice / challan pickers need it); adding, changing and
@@ -53,7 +54,49 @@ export class CustomerController {
     private readonly appLogger: AppLogger,
 
     private readonly directoryService: CustomerDirectoryService,
+
+    private readonly typeService: CustomerTypeService,
   ) {}
+
+  private async typeCall(req: any, res: Response, operation: string, fn: () => Promise<TypeResult>) {
+    const log = this.appLogger.forContext('CustomerController', operation, {});
+    try {
+      const result = await fn();
+      if (!result.success) {
+        log.warn(`Rejected — ${result.message}`);
+        return failedRes(res, result.message, result.statusCode ?? 400);
+      }
+      return successRes(res, result.message, result.data);
+    } catch (error) {
+      log.error(`Unhandled error in ${operation}`, error);
+      return failedRes(res, 'Something went wrong', 500);
+    }
+  }
+
+  private typeRequester(req: any) {
+    return { companyId: Number(req.user?.company_id), userId: Number(req.user?.user_id) };
+  }
+
+  /** "Change type" dialog: what changes going Individual ↔ Business (?gstin= checks a typed GSTIN). */
+  @Get('/:id/change-type')
+  @RequirePermissions('customers.edit')
+  async changeTypePreview(@Req() req: any, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Query() query: any) {
+    return this.typeCall(req, res, 'changeTypePreview', () => this.typeService.preview(id, query || {}, this.typeRequester(req)));
+  }
+
+  /** Individual ↔ Business, with open quotations and draft challans following (see customer-type.rules.ts). */
+  @Post('/:id/change-type')
+  @RequirePermissions('customers.edit')
+  async changeType(@Req() req: any, @Res() res: Response, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.typeCall(req, res, 'changeType', () => this.typeService.apply(id, body || {}, this.typeRequester(req)));
+  }
+
+  /** The customer's history (type changes). */
+  @Get('/:id/history')
+  @RequirePermissions('customers.view')
+  async history(@Req() req: any, @Res() res: Response, @Param('id', ParseIntPipe) id: number) {
+    return this.typeCall(req, res, 'history', () => this.typeService.history(id, this.typeRequester(req)));
+  }
 
   /** The Customers page: customers with billing figures, tile counts, filters and sorting. */
   @Get('/directory')
@@ -398,6 +441,7 @@ export class CustomerController {
         return failedRes(
           res,
           response.message,
+          (response as any).statusCode,
         );
       }
 

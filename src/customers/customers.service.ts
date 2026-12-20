@@ -716,6 +716,25 @@ export class CustomerService {
         };
       }
 
+      // Individual <-> Business goes through "Change type"
+      // (POST /customer/:id/change-type), which keeps each type's rules
+      // and the open quotations and challans in step.
+      if (
+        data.customer_type !== undefined &&
+        String(data.customer_type).toUpperCase() !==
+          String(customer.customer_type).toUpperCase()
+      ) {
+        await transaction.rollback();
+
+        return {
+          success: false,
+          message:
+            'Use "Change type" to switch between Individual and Business',
+          data: null,
+          statusCode: 400,
+        };
+      }
+
       // =====================================
       // UPDATE CUSTOMER
       // =====================================

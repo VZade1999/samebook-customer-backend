@@ -5,6 +5,7 @@ import { CompanyModulesService } from 'src/company-modules/company-modules.servi
 import { parseTz, todayIn } from 'src/dashboard/dashboard.rules';
 import { CustomerService } from 'src/customers/customers.service';
 import { CustomerDirectoryService } from 'src/customers/customer-directory.service';
+import { CustomerTypeService } from 'src/customers/customer-type.service';
 import { ProductService } from 'src/products/products.service';
 import { ProductCatalogService } from 'src/products/product-catalog.service';
 import { StockService } from 'src/stock/stock.service';
@@ -120,8 +121,9 @@ export class AiAssistantService {
     chat: ChatService,
     meetings: MeetingsService,
     connectSettings: ConnectSettingsService,
+    customerType: CustomerTypeService,
   ) {
-    this.services = { customers, directory, products, catalog, stock, quotations, challans, invoices, dashboard, company, lookup, purchaseOrders, suppliers, bills, ledger, money, reports, chat, meetings, connectSettings };
+    this.services = { customers, directory, products, catalog, stock, quotations, challans, invoices, dashboard, company, lookup, purchaseOrders, suppliers, bills, ledger, money, reports, chat, meetings, connectSettings, customerType };
     if (!this.pool.ready) {
       this.appLogger.forContext('AiAssistantService', 'constructor').error('No AI provider configured (GEMINI_API_KEY / CEREBRAS_API_KEY / GROQ_API_KEY)');
     }
