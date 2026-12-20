@@ -2,6 +2,7 @@ import {
   NO_ROLE_RANK,
   PLATFORM_PERMISSIONS,
   canGiveRoles,
+  canEditOwnJob,
   canGrantPermissions,
   canManage,
   canSetManager,
@@ -118,6 +119,15 @@ describe('who may manage whom', () => {
     expect(canManage(manager, { id: 7, rank: 5 }, tree).ok).toBe(true); // indirect report
     expect(canManage(manager, { id: 6, rank: 4, name: 'Ravi' }, tree)).toEqual({ ok: false, reason: expect.stringMatching(/Ravi isn't in your team/) });
     expect(canManage(manager, { id: 4, rank: 2, name: 'Asha' }, tree)).toEqual({ ok: false, reason: expect.stringMatching(/Asha has the same or a higher role/) });
+  });
+
+  it('an Admin may change only their own job (title, department, manager); others may not', () => {
+    expect(canEditOwnJob(admin, ['designation', 'department', 'reports_to']).ok).toBe(true);
+    expect(canEditOwnJob(admin, []).ok).toBe(true);
+    for (const f of ['role_ids', 'email', 'password', 'first_name', 'phone']) {
+      expect(canEditOwnJob(admin, ['designation', f])).toEqual({ ok: false, reason: expect.stringMatching(/only your job title, department and manager/) });
+    }
+    expect(canEditOwnJob(manager, ['designation'])).toEqual({ ok: false, reason: expect.stringMatching(/Ask your Admin/) });
   });
 
   it('gives roles: Admin any company role; others only lower ones; never Super Admin', () => {

@@ -145,6 +145,23 @@ export function canManage(actor: Actor, target: Person, parentOf: ParentMap): Ve
   return yes;
 }
 
+/** What someone may change on their OWN Team entry (Admins only — see canEditOwnJob). */
+export const OWN_JOB_FIELDS: readonly string[] = ['designation', 'department', 'reports_to'];
+
+/**
+ * May `actor` change these fields on their own entry? Only an Admin, and only
+ * their job: title, department and manager (nobody sits above the top Admin to
+ * do it for them). Roles, email and password stay locked on yourself — roles
+ * need another Admin; name, phone and password are on My Profile.
+ */
+export function canEditOwnJob(actor: Actor, fields: string[]): Verdict {
+  if (!actor.admin) return no('Ask your Admin to change your job title, department or manager');
+  if (fields.some((f) => !OWN_JOB_FIELDS.includes(f))) {
+    return no('On your own entry you can change only your job title, department and manager — your roles need another Admin, and your name, phone and password are on My Profile');
+  }
+  return yes;
+}
+
 /** May `actor` give these roles? Admins: any company role. Others: only roles below their own level. */
 export function canGiveRoles(actor: Actor, roles: { name: string; level: number; scope?: string }[]): Verdict {
   const platform = roles.find((r) => isPlatformRole({ scope: r.scope || 'COMPANY' }));

@@ -15,6 +15,7 @@ import { CompanyRolesService } from '../company-roles.service';
 import {
   type Verdict,
   ADMIN_LEVEL,
+  canEditOwnJob,
   canGiveRoles,
   canManage,
   canSetManager,
@@ -77,6 +78,8 @@ export class UsersService {
       team_size: team,
       is_me: p.id === me.id,
       can_manage: verdict.ok,
+      // An Admin may change their own job title, department and manager (nothing else).
+      can_edit_job: p.id === me.id && me.admin,
       why_not: verdict.ok ? null : verdict.reason,
     };
   }
@@ -261,7 +264,12 @@ export class UsersService {
     const me = await this.access.actor(Number(callerId), companyId);
     const target = me.people.find((p) => p.id === Number(userId));
     if (!target) throw new NotFoundException('User not found');
-    must(canManage(me, { id: target.id, rank: target.rank, name: target.first_name || target.name, platform: target.platform }, me.parentOf));
+    if (target.id === me.id) {
+      // Your own entry: an Admin may change only their job (title, department, manager).
+      must(canEditOwnJob(me, Object.keys(payload || {}).filter((k) => payload[k] !== undefined)));
+    } else {
+      must(canManage(me, { id: target.id, rank: target.rank, name: target.first_name || target.name, platform: target.platform }, me.parentOf));
+    }
 
     const changes: Record<string, unknown> = {};
     if (payload?.first_name !== undefined) {
