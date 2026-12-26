@@ -19,6 +19,8 @@ export interface companiesAttributes {
   sales_flow?: string | null;
   /** 1 = transport on quotations and invoices carries GST at the goods' rate (the GST rule); 0 = turned off by an Admin. */
   transport_gst?: number;
+  /** PDF design for quotations, invoices and challans: null = Classic, or MINIMAL / EXECUTIVE / ELEGANT. */
+  pdf_template?: string | null;
   logo?: Buffer;
   /** Signature and/or stamp (PNG) printed above "Authorised Signatory"; null = none. */
   signature?: Buffer | null;
@@ -44,6 +46,7 @@ export type companiesOptionalAttributes =
   | 'default_terms_conditions'
   | 'sales_flow'
   | 'transport_gst'
+  | 'pdf_template'
   | 'logo'
   | 'signature'
   | 'is_active'
@@ -73,6 +76,7 @@ export class companies
   default_terms_conditions?: string;
   sales_flow?: string | null;
   transport_gst?: number;
+  pdf_template?: string | null;
   logo?: Buffer;
   signature?: Buffer | null;
   is_active?: number;
@@ -152,6 +156,10 @@ export class companies
           allowNull: false,
           defaultValue: 1,
         },
+        pdf_template: {
+          type: DataTypes.STRING(20),
+          allowNull: true,
+        },
         logo: {
           type: DataTypes.BLOB('medium'),
           allowNull: true,
@@ -183,7 +191,9 @@ export class companies
         timestamps: false,
         // The signature image is read only where it is printed (GET /companies/signature),
         // never with the rest of the company; a query that needs it names it in `attributes`.
-        defaultScope: { attributes: { exclude: ['signature'] } },
+        // pdf_template likewise is read only by GET/PUT /companies/pdf-template, so the
+        // backend also runs on a database where scripts/add_pdf_template.sql hasn't run yet.
+        defaultScope: { attributes: { exclude: ['signature', 'pdf_template'] } },
         indexes: [
           {
             name: 'PRIMARY',

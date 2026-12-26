@@ -13,6 +13,7 @@ import { CacheService, companyScope } from '../common/cache/cache.service';
 import { parseSalesFlow, storedSalesFlow } from './sales-flow.rules';
 import { transportTaxed } from '../common/transport-gst.rules';
 import { parseSignature, signatureDataUrl } from './signature.rules';
+import { PDF_TEMPLATES, parsePdfTemplate, pdfTemplateToStore, storedPdfTemplate } from './pdf-template.rules';
 
 // Identity context passed down from the controller (and from the AI agent's
 // tool-calling path, which invokes this service directly) for every call.
@@ -103,6 +104,34 @@ export class CompanyService {
     if (!company) return { success: false, message: 'Company not found' };
     if (company.sales_flow !== flow) await this.Companies.update({ sales_flow: flow }, { where: { id: company.id } });
     return { success: true, message: 'Saved — the screens now follow how you sell', data: { sales_flow: flow } };
+  }
+
+  /**
+   * "Document design" (pdf-template.rules.ts): how the company's quotation,
+   * invoice and challan PDFs look. Read by every PDF, so any signed-in user of
+   * the company can read it.
+   */
+  async getPdfTemplate(requester: CompanyRequester) {
+    const company = await this.Companies.findOne({
+      where: { id: requester.companyId, is_active: 1 },
+      attributes: ['id', 'pdf_template'],
+    });
+    if (!company) return { success: false, message: 'Company not found' };
+    return { success: true, message: 'Document design', data: { pdf_template: storedPdfTemplate(company.pdf_template) } };
+  }
+
+  async setPdfTemplate(requester: CompanyRequester, value: unknown) {
+    const template = parsePdfTemplate(value);
+    if (!template) return { success: false, message: `Choose one of the designs: ${PDF_TEMPLATES.join(', ')}` };
+    const company = await this.Companies.findOne({ where: { id: requester.companyId, is_active: 1 }, attributes: ['id', 'pdf_template'] });
+    if (!company) return { success: false, message: 'Company not found' };
+    const stored = pdfTemplateToStore(template);
+    if ((company.pdf_template ?? null) !== stored) await this.Companies.update({ pdf_template: stored }, { where: { id: company.id } });
+    return {
+      success: true,
+      message: 'Saved — your quotations, invoices and delivery challans now print in this design',
+      data: { pdf_template: template },
+    };
   }
 
   /**

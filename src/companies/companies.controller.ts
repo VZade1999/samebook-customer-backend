@@ -59,6 +59,31 @@ export class CompanyController {
     }
   }
 
+  // "Document design": every quotation, invoice and challan PDF reads it, so any
+  // signed-in user of the company can; changing it is a company editor's.
+  @Get('/pdf-template')
+  async getPdfTemplate(@Req() req: Request, @Res() res: Response) {
+    try {
+      const response = await this.companyService.getPdfTemplate(this.getRequester(req));
+      if (!response.success) return failedRes(res, response.message, 404);
+      return successRes(res, response.message, response.data);
+    } catch (error) {
+      return errorRes(res, error);
+    }
+  }
+
+  @Put('/pdf-template')
+  @RequirePermissions('companies.edit')
+  async setPdfTemplate(@Req() req: Request, @Res() res: Response, @Body() body: { pdf_template?: unknown }) {
+    try {
+      const response = await this.companyService.setPdfTemplate(this.getRequester(req), body?.pdf_template);
+      if (!response.success) return failedRes(res, response.message, 400);
+      return successRes(res, response.message, response.data);
+    } catch (error) {
+      return errorRes(res, error);
+    }
+  }
+
   // "GST on transport": the quotation and invoice editors read it, so any
   // signed-in user of the company can; changing it is a company editor's.
   @Get('/tax-settings')
